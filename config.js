@@ -1,4 +1,4 @@
-// Pega aca la URL de tu Realtime Database de Firebase (ver LEEME.md)
+// URL de la Realtime Database de Firebase
 window.STREET_CONFIG = {
-  firebaseUrl: ''   // ej: 'https://street-prueba-default-rtdb.firebaseio.com'
+  firebaseUrl: 'https://street-prueba-default-rtdb.firebaseio.com'
 };
