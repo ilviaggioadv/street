@@ -196,6 +196,12 @@ var LOCK = (function(){
   return m ? m[1] : '';
 })();
 var KEY = 'street_v1' + (LOCK ? '_' + LOCK : '');
+var CID = (function(){
+  var v = '';
+  try { v = localStorage.getItem('street_cid') || ''; } catch(e) {}
+  if(!v){ v = 'c' + Math.random().toString(36).slice(2, 10) + new Date().getTime().toString(36); try { localStorage.setItem('street_cid', v); } catch(e) {} }
+  return v;
+})();
 var DAY = 864e5;
 var C0 = {lat: -32.79944, lng: -63.86833};   // General Cabrera
 
@@ -248,12 +254,8 @@ function defaultState(){
     weather: null,
     saved: [],
     pos: {},
-    passenger: {strikes: 0, fee: 0, requested: 0, cancelled: 0},
-    drivers: [
-      mkDriver('d1', 'Carlos (ejemplo)', 'auto', 'aprobado', 5000, true, {marca: 'Volkswagen', modelo: 'Gol Trend', anio: '2016', color: 'Gris', patente: 'AB 123 CD'}, 94, 20),
-      mkDriver('d2', 'Marcos (ejemplo)', 'moto', 'aprobado', 0, false, {marca: 'Honda', modelo: 'Wave 110', anio: '2022', color: 'Roja', patente: '123 ABC'}, 49, 10),
-      mkDriver('d3', 'Lucia (ejemplo)', 'auto', 'pendiente', 0, false, {marca: 'Fiat', modelo: 'Cronos', anio: '2021', color: 'Blanco', patente: 'AC 456 EF'}, 0, 0)
-    ],
+    clients: {},
+    drivers: [],
     trips: [], ledger: [], nextId: 100,
     sel: {driver: 'd1'},
     draft: {from: {lat: C0.lat, lng: C0.lng, label: 'Centro de General Cabrera'}, to: null, vehicle: 'auto', pay: 'efectivo', km: 0, coords: null, real: false, driverId: null, fromAuto: true}
@@ -261,7 +263,7 @@ function defaultState(){
 }
 var S;
 var ui = {prevMap: null, searchErr: false, pick: 'to', editing: true, q: '', results: [], routeTok: 0, mapSig: '', modal: null, focusId: null};
-var SHARED = ['cfg', 'sim', 'drivers', 'trips', 'ledger', 'nextId', 'passenger', 'pos'];
+var SHARED = ['cfg', 'sim', 'drivers', 'trips', 'ledger', 'nextId', 'clients', 'pos'];
 var LOCAL = ['role', 'adminTab', 'reg', 'mapSize', 'sel', 'draft'];
 var SYNC = {mode: 'server', raw: '', server: false, base: '', ver: 0, snap: null, pending: 0, skew: 0, ok: false, seen: {}};
 function rd(st, k){ try { var r = st.getItem(k); return r ? JSON.parse(r) : null; } catch(e) { return null; } }
@@ -275,6 +277,7 @@ function load(){
   if(pf.saved) S.saved = pf.saved;
   for(var c in base.cfg){ if(S.cfg[c] === undefined) S.cfg[c] = base.cfg[c]; }
   if(S.draft && S.draft.fromAuto === undefined) S.draft.fromAuto = true;
+  ui.myDrv = rd(localStorage, KEY + '_mydrv');
   if(LOCK) S.role = LOCK;
 }
 function save(){
@@ -296,10 +299,14 @@ function diffShared(){
     if(up.length){ p[k] = {upsert: up}; any = true; }
   });
   if(cur.ledger.length > snap.ledger.length){ p.ledger = {push: cur.ledger.slice(snap.ledger.length)}; any = true; }
-  ['cfg', 'sim', 'passenger'].forEach(function(k){ if(JSON.stringify(cur[k]) !== JSON.stringify(snap[k])){ p[k] = cur[k]; any = true; } });
-  var pc = cur.pos || {}, ps = snap.pos || {}, pu = {}, pn = 0;
-  for(var pid in pc){ if(JSON.stringify(pc[pid]) !== JSON.stringify(ps[pid])){ pu[pid] = pc[pid]; pn++; } }
-  if(pn){ p.pos = {upsert: pu}; any = true; }
+  ['cfg', 'sim'].forEach(function(k){ if(JSON.stringify(cur[k]) !== JSON.stringify(snap[k])){ p[k] = cur[k]; any = true; } });
+  ['pos', 'clients'].forEach(function(k){
+    var pc = cur[k] || {}, ps = snap[k] || {}, pu = {}, pn = 0;
+    for(var pid in pc){ if(JSON.stringify(pc[pid]) !== JSON.stringify(ps[pid])){ pu[pid] = pc[pid]; pn++; } }
+    if(pn){ p[k] = {upsert: pu}; any = true; }
+  });
+  var del = snap.drivers.filter(function(x){ return !cur.drivers.some(function(y){ return y.id === x.id; }); }).map(function(x){ return x.id; });
+  if(del.length){ p.drivers = p.drivers || {upsert: []}; p.drivers.del = del; any = true; }
   if(cur.nextId !== snap.nextId){ p.nextId = cur.nextId; any = true; }
   return any ? p : null;
 }
@@ -345,7 +352,7 @@ function fbj(path, opts){ opts = opts || {}; opts.cache = 'no-store'; return fet
 function ledgerKey(l){ return l.date + '_' + (l.tripId || l.driverId || 'x'); }
 function idNum(id){ return parseInt(String(id).replace(/\D/g, ''), 10) || 0; }
 function toFb(sh){
-  var o = {cfg: sh.cfg, sim: sh.sim, passenger: sh.passenger, nextId: sh.nextId, drivers: {}, trips: {}, ledger: {}, pos: sh.pos || {}};
+  var o = {cfg: sh.cfg, sim: sh.sim, clients: sh.clients || {}, nextId: sh.nextId, drivers: {}, trips: {}, ledger: {}, pos: sh.pos || {}};
   sh.drivers.forEach(function(d){ o.drivers[d.id] = d; }); sh.trips.forEach(function(t){ o.trips[t.id] = t; });
   sh.ledger.forEach(function(l){ o.ledger[ledgerKey(l)] = l; });
   return o;
@@ -353,13 +360,13 @@ function toFb(sh){
 function fromFb(raw){
   var base = defaultState();
   function vals(o){ return o ? Object.keys(o).map(function(k){ return o[k]; }) : []; }
-  var sh = {cfg: raw.cfg || base.cfg, sim: raw.sim || base.sim, passenger: raw.passenger || base.passenger, nextId: raw.nextId || 100};
+  var sh = {cfg: raw.cfg || base.cfg, sim: raw.sim || base.sim, nextId: raw.nextId || 100};
   sh.cfg.holidays = sh.cfg.holidays || [];
   for(var c in base.cfg){ if(sh.cfg[c] === undefined) sh.cfg[c] = base.cfg[c]; }
   sh.drivers = vals(raw.drivers).sort(function(a, b){ return idNum(a.id) - idNum(b.id); });
   sh.trips = vals(raw.trips).sort(function(a, b){ return b.createdAt - a.createdAt; });
   sh.trips.forEach(function(t){ t.dismissedBy = t.dismissedBy || []; t.items = t.items || []; });
-  sh.pos = raw.pos || {};
+  sh.pos = raw.pos || {}; sh.clients = raw.clients || {};
   sh.ledger = Object.keys(raw.ledger || {}).sort().map(function(k){ return raw.ledger[k]; });
   return sh;
 }
@@ -368,10 +375,10 @@ function fbPush(patch){
   if(patch.full) req = fbj('', {method: 'PUT', body: JSON.stringify(toFb(patch.full))});
   else {
     var up = {};
-    ['drivers', 'trips'].forEach(function(k){ if(patch[k]) patch[k].upsert.forEach(function(it){ up[k + '/' + it.id] = it; }); });
+    ['drivers', 'trips'].forEach(function(k){ if(patch[k]){ (patch[k].upsert || []).forEach(function(it){ up[k + '/' + it.id] = it; }); (patch[k].del || []).forEach(function(id){ up[k + '/' + id] = null; }); } });
     if(patch.ledger) patch.ledger.push.forEach(function(l){ up['ledger/' + ledgerKey(l)] = l; });
-    if(patch.pos) Object.keys(patch.pos.upsert).forEach(function(id){ up['pos/' + id] = patch.pos.upsert[id]; });
-    ['cfg', 'sim', 'passenger', 'nextId'].forEach(function(k){ if(patch[k] !== undefined) up[k] = patch[k]; });
+    ['pos', 'clients'].forEach(function(k){ if(patch[k]) Object.keys(patch[k].upsert).forEach(function(id){ up[k + '/' + id] = patch[k].upsert[id]; }); });
+    ['cfg', 'sim', 'nextId'].forEach(function(k){ if(patch[k] !== undefined) up[k] = patch[k]; });
     req = fbj('', {method: 'PATCH', body: JSON.stringify(up)});
   }
   SYNC.pending++;
@@ -431,7 +438,13 @@ function renderSoft(){
 function getDriver(id){ for(var i = 0; i < S.drivers.length; i++) if(S.drivers[i].id === id) return S.drivers[i]; return null; }
 function getTrip(id){ for(var i = 0; i < S.trips.length; i++) if(S.trips[i].id === id) return S.trips[i]; return null; }
 function getSaved(id){ for(var i = 0; i < S.saved.length; i++) if(S.saved[i].id === id) return S.saved[i]; return null; }
-function curDriver(){ return getDriver(S.sel.driver) || S.drivers[0] || null; }
+function curDriver(){
+  var d = ui.myDrv ? getDriver(ui.myDrv) : null;
+  if(!d){ for(var i = 0; i < S.drivers.length; i++) if(S.drivers[i].deviceId === CID){ d = S.drivers[i]; break; } }
+  if(d && ui.myDrv !== d.id){ ui.myDrv = d.id; wr(localStorage, KEY + '_mydrv', d.id); }
+  return d;
+}
+function pst(){ var c = S.clients[CID]; if(!c){ c = {strikes: 0, fee: 0, requested: 0, cancelled: 0}; S.clients[CID] = c; } return c; }
 function inZone(p){ return hav(S.cfg.center, p) <= S.cfg.radiusKm; }
 function estKm(a, b){ return Math.max(0.3, Math.round(hav(a, b) * S.cfg.roadFactor * 10) / 10); }
 function etaMin(km){ return Math.max(1, Math.ceil(km / S.cfg.citySpeed * 60)); }
@@ -476,7 +489,7 @@ function activeTripOfDriver(d){
   return null;
 }
 function activeTripOfPassenger(){
-  for(var i = 0; i < S.trips.length; i++){ var t = S.trips[i]; if(t.status === 'buscando' || t.status === 'aceptado' || t.status === 'en_curso') return t; }
+  for(var i = 0; i < S.trips.length; i++){ var t = S.trips[i]; if(t.clientId === CID && (t.status === 'buscando' || t.status === 'aceptado' || t.status === 'en_curso')) return t; }
   return null;
 }
 function cancelRate(d){ return d.accepted ? Math.round(d.cancelled / d.accepted * 100) : 0; }
@@ -841,8 +854,8 @@ function cancelByPassenger(tid){
   if(t.driverId && age > S.cfg.cancelMaxSec){ toast('Pasaron mas de ' + Math.round(S.cfg.cancelMaxSec / 60) + ' minutos: ya no se puede cancelar desde la app'); render(); return; }
   var penal = !!t.driverId && age > S.cfg.cancelFreeSec;
   if(t.driverId){ var d = getDriver(t.driverId); if(d && d.accepted > 0) d.accepted--; }
-  if(penal){ S.passenger.strikes++; S.passenger.fee += S.cfg.lateCancelFee; }
-  S.passenger.cancelled++;
+  if(penal){ pst().strikes++; pst().fee += S.cfg.lateCancelFee; }
+  pst().cancelled++;
   t.status = 'cancelado'; t.cancelledBy = 'pasajero'; t.penalized = penal;
   toast(penal ? 'Viaje cancelado. Se suma un cargo de ' + fmt(S.cfg.lateCancelFee) + ' a tu proximo viaje' : 'Viaje cancelado sin costo');
   commit();
@@ -868,14 +881,14 @@ function requestTrip(){
   var tg = dr.driverId ? getDriver(dr.driverId) : null;
   if(tg && !nearbyDrivers(dr.from).some(function(n){ return n.d.id === tg.id; })){ toast('Ese chofer ya no esta disponible'); dr.driverId = null; ui.modal = null; commit(); return; }
   var km = dr.km || estKm(dr.from, dr.to), q = quote(dr.vehicle, km);
-  var fee = S.passenger.fee || 0;
+  var fee = pst().fee || 0;
   S.trips.unshift({
     id: uid('t'), from: dr.from, to: dr.to, vehicle: dr.vehicle, pay: dr.pay,
     km: km, price: q.price + fee, feeCharged: fee, items: q.items, capped: q.capped, coords: dr.coords,
-    status: 'buscando', driverId: null, target: tg ? tg.id : null, createdAt: nowMs(), rated: 0, dismissedBy: []
+    clientId: CID, status: 'buscando', driverId: null, target: tg ? tg.id : null, createdAt: nowMs(), rated: 0, dismissedBy: []
   });
   dr.driverId = null;
-  S.passenger.fee = 0; S.passenger.requested++;
+  pst().fee = 0; pst().requested++;
   ui.modal = null;
   if(!LOCK && !SYNC.server) notifyNewTrip(S.trips[0]);
   toast('Pedido enviado. Los choferes conectados reciben el aviso.');
@@ -883,19 +896,30 @@ function requestTrip(){
 }
 
 /* ---------- acciones: chofer ---------- */
-function setDriver(id){ S.sel.driver = id; S.reg = false; commit(); }
-function toggleReg(){ S.reg = !S.reg; commit(); }
+function reRegister(){
+  var d = curDriver(); if(!d || d.status !== 'rechazado') return;
+  S.drivers = S.drivers.filter(function(x){ return x.id !== d.id; }); ui.myDrv = null; wr(localStorage, KEY + '_mydrv', null); commit();
+}
+function deleteDriver(id){
+  var d = getDriver(id); if(!d) return;
+  if(activeTripOfDriver(d)){ toast('Tiene un viaje en curso'); return; }
+  if(!confirm('Eliminar a ' + d.name + '? El dispositivo podra registrarse de nuevo.')) return;
+  S.drivers = S.drivers.filter(function(x){ return x.id !== id; }); commit();
+}
 function registerDriver(){
   var name = $('reg-name').value.trim();
   if(!name){ toast('Escribi tu nombre'); return; }
   var veh = {marca: $('reg-marca').value.trim(), modelo: $('reg-modelo').value.trim(), anio: $('reg-anio').value.trim(), color: $('reg-color').value.trim(), patente: $('reg-patente').value.trim().toUpperCase()};
   if(!veh.marca || !veh.modelo || !veh.anio || !veh.patente){ toast('Completa marca, modelo, año y patente del vehiculo'); return; }
+  var norm = function(x){ return String(x || '').replace(/\s+/g, '').toUpperCase(); };
+  if(S.drivers.some(function(x){ return x.deviceId === CID; })){ toast('Este dispositivo ya tiene un chofer registrado'); return; }
+  if(S.drivers.some(function(x){ return x.veh && norm(x.veh.patente) === norm(veh.patente); })){ toast('Esa patente ya esta registrada'); return; }
   var d = mkDriver(uid('d'), name, $('reg-veh').value, 'pendiente', 0, false, veh, 0, 0);
   d.danos = $('reg-danos').value.trim();
   ['dni', 'selfie', 'licencia', 'cedula', 'seguro', 'cascos'].forEach(function(k){ d.docs[k] = $('reg-' + k).checked; });
   d.licenciaVence = $('reg-lic').value; d.seguroVence = $('reg-seg').value;
   if(!d.licenciaVence || !d.seguroVence){ toast('Completa las fechas de vencimiento'); return; }
-  S.drivers.push(d); S.sel.driver = d.id; S.reg = false;
+  d.deviceId = CID; S.drivers.push(d); ui.myDrv = d.id; wr(localStorage, KEY + '_mydrv', d.id);
   toast('Registro enviado. Un administrador lo va a revisar.');
   commit();
 }
@@ -1173,9 +1197,9 @@ function viewPasajero(){
   h += vehOption('auto', km) + vehOption('moto', km) + nearbyHtml();
   var q = quote(dr.vehicle, km);
   if(q.capped) h += '<div class="note">Se aplico el tope maximo de ' + S.cfg.capMult + ' veces la tarifa normal.</div>';
-  if(S.passenger.fee > 0) h += '<div class="note">Se suma un cargo de ' + fmt(S.passenger.fee) + ' por cancelar tarde un viaje anterior.</div>';
-  h += '<div class="stick"><button class="btn" onclick="openPay()">' + reqLabel() + ' · ' + fmt(q.price + (S.passenger.fee || 0)) + '</button></div>';
-  var hist = S.trips.filter(function(x){ return x.status === 'completado' || x.status === 'cancelado' || x.status === 'expirado'; }).slice(0, 5);
+  if(pst().fee > 0) h += '<div class="note">Se suma un cargo de ' + fmt(pst().fee) + ' por cancelar tarde un viaje anterior.</div>';
+  h += '<div class="stick"><button class="btn" onclick="openPay()">' + reqLabel() + ' · ' + fmt(q.price + (pst().fee || 0)) + '</button></div>';
+  var hist = S.trips.filter(function(x){ return x.clientId === CID && (x.status === 'completado' || x.status === 'cancelado' || x.status === 'expirado'); }).slice(0, 5);
   if(hist.length){
     h += '<h3>Viajes recientes</h3><div class="card">';
     hist.forEach(function(x){ h += '<div class="kv"><span>' + tripRoute(x) + '<br><small>' + x.status + '</small></span><b>' + fmt(x.price) + '</b></div>'; });
@@ -1241,11 +1265,11 @@ function modalRequest(t, d){
   return wrap(h, true);
 }
 function modalPay(){
-  var dr = S.draft, km = dr.km || estKm(dr.from, dr.to), q = quote(dr.vehicle, km), total = q.price + (S.passenger.fee || 0);
+  var dr = S.draft, km = dr.km || estKm(dr.from, dr.to), q = quote(dr.vehicle, km), total = q.price + (pst().fee || 0);
   var opts = [['efectivo', 'Efectivo', 'Le pagas al chofer al llegar'], ['transferencia', 'Transferencia', 'Le transferis al chofer (funciona igual que efectivo)'], ['digital', 'Tarjeta', 'Se cobra en la app']];
   var h = '<h2>¿Como vas a pagar?</h2><p class="muted">' + esc(dr.from.label) + ' → ' + esc(dr.to.label) + ' · ' + kmTxt(km) + '</p>';
   opts.forEach(function(o){ h += '<div class="opt ' + (dr.pay === o[0] ? 'on' : '') + '" onclick="setPay(\'' + o[0] + '\')"><span class="rd"></span><div><b>' + o[1] + '</b><small>' + o[2] + '</small></div></div>'; });
-  if(S.passenger.fee > 0) h += '<p class="muted">Incluye un cargo de ' + fmt(S.passenger.fee) + ' por una cancelacion tardia anterior.</p>';
+  if(pst().fee > 0) h += '<p class="muted">Incluye un cargo de ' + fmt(pst().fee) + ' por una cancelacion tardia anterior.</p>';
   h += '<button class="btn" onclick="requestTrip()">' + reqLabel() + ' · ' + fmt(total) + '</button><button class="btn ghost" onclick="closeModal()">Volver</button>';
   return wrap(h, false);
 }
@@ -1267,7 +1291,7 @@ function modalAddPlace(){
 }
 function autoModal(){
   if(S.role === 'pasajero'){
-    var done = S.trips.filter(function(x){ return x.status === 'completado' && !x.rated; })[0];
+    var done = S.trips.filter(function(x){ return x.clientId === CID && x.status === 'completado' && !x.rated; })[0];
     if(done) return modalRating(done);
     var t = activeTripOfPassenger();
     if(t && t.status === 'aceptado' && !t.seenAccept) return modalAccepted(t);
@@ -1302,13 +1326,10 @@ function regForm(){
 }
 function viewChofer(){
   var h = brand('Chofer'), d = curDriver();
-  h += '<label>Perfil de prueba</label><select onchange="setDriver(this.value)">';
-  S.drivers.forEach(function(x){ h += '<option value="' + x.id + '"' + (d && x.id === d.id ? ' selected' : '') + '>' + esc(x.name) + ' · ' + x.vehicle + ' · ' + x.status + '</option>'; });
-  h += '</select><button class="btn ghost sm" onclick="toggleReg()">' + (S.reg ? 'Cerrar registro' : 'Registrarme como chofer nuevo') + '</button>';
-  if(S.reg) return h + regForm();
+  if(!d) return h + '<div class="note ok">Este dispositivo todavia no tiene un chofer registrado. Completa el registro: un administrador lo revisa antes de habilitarte. Cada dispositivo puede registrar un solo chofer.</div>' + regForm();
   if(!d) return h;
   if(d.status === 'pendiente') return h + '<div class="note">Tu registro esta en revision. Un administrador va a revisar tus documentos y te habilita.</div>';
-  if(d.status === 'rechazado') return h + '<div class="note bad">Tu registro fue rechazado. Corregi tus documentos y volve a registrarte.</div>';
+  if(d.status === 'rechazado') return h + '<div class="note bad">Tu registro fue rechazado. Corregi tus documentos y volve a registrarte.</div><button class="btn" onclick="reRegister()">Volver a registrarme</button>';
   if(d.status === 'bloqueado') return h + '<div class="note bad">Cuenta bloqueada: ' + esc(d.blockReason || 'revision pendiente') + '. Un administrador la tiene que revisar.</div>';
 
   var ok = docsVigentes(d), act = activeTripOfDriver(d);
@@ -1382,6 +1403,7 @@ function adminChoferes(){
     if(d.status !== 'aprobado') h += '<button class="btn sm green" onclick="setStatus(\'' + d.id + '\',\'aprobado\')">' + (d.status === 'bloqueado' ? 'Desbloquear' : 'Aprobar') + '</button>';
     if(d.status === 'pendiente') h += '<button class="btn sm bad" onclick="setStatus(\'' + d.id + '\',\'rechazado\')">Rechazar</button>';
     if(d.status === 'aprobado') h += '<button class="btn sm bad" onclick="setStatus(\'' + d.id + '\',\'bloqueado\')">Bloquear</button>';
+    h += '<button class="btn sm ghost" onclick="deleteDriver(\'' + d.id + '\')">Eliminar</button>';
     h += '</div>';
   });
   return h;
@@ -1408,8 +1430,9 @@ function adminZona(){
   return h;
 }
 function adminViajes(){
-  var p = S.passenger;
-  var h = '<div class="card"><b>Pasajero de prueba</b><div class="kv"><span>Pedidos</span><b>' + p.requested + '</b></div><div class="kv"><span>Cancelados</span><b>' + p.cancelled + '</b></div><div class="kv"><span>Penalizaciones</span><b>' + p.strikes + '</b></div><div class="kv"><span>Cargo pendiente</span><b>' + fmt(p.fee) + '</b></div></div>';
+  var p = {requested: 0, cancelled: 0, strikes: 0, fee: 0, n: 0};
+  Object.keys(S.clients).forEach(function(k){ var c = S.clients[k]; p.n++; p.requested += c.requested || 0; p.cancelled += c.cancelled || 0; p.strikes += c.strikes || 0; p.fee += c.fee || 0; });
+  var h = '<div class="card"><b>Pasajeros (' + p.n + ' dispositivos)</b><div class="kv"><span>Pedidos</span><b>' + p.requested + '</b></div><div class="kv"><span>Cancelados</span><b>' + p.cancelled + '</b></div><div class="kv"><span>Penalizaciones</span><b>' + p.strikes + '</b></div><div class="kv"><span>Cargo pendiente</span><b>' + fmt(p.fee) + '</b></div></div>';
   if(!S.trips.length) return h + '<p class="muted">Todavia no hay viajes.</p>';
   return h + S.trips.slice(0, 30).map(function(t){
     var d = t.driverId ? getDriver(t.driverId) : null;
