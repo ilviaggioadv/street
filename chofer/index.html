@@ -172,6 +172,12 @@ label{display:block;font-weight:600;font-size:12px;margin:12px 0 4px;color:var(-
 .dm{width:34px;height:34px;border-radius:50%;background:#f6ecee;color:#6b1220;border:2px solid #a31f34;display:flex;align-items:center;justify-content:center;box-shadow:0 1px 4px rgba(0,0,0,.45)}
 .dm svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 .dm.sel{background:#a31f34;color:#fff;border-color:#fff}
+.dm.stale{opacity:.55}
+.avatar img{width:100%;height:100%;object-fit:cover;border-radius:50%}
+.fbtn{display:inline-block;padding:9px 13px;border:1px solid rgba(255,255,255,.28);border-radius:12px;font-size:13px;font-weight:700;cursor:pointer;margin:4px 6px 4px 0;text-transform:none;letter-spacing:0;color:var(--ink)}
+.vimg{display:inline-flex;flex:0 0 auto;vertical-align:middle;margin-right:8px}
+.thumbs{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}.thumbs div{font-size:11px;color:var(--mut);text-align:center}
+.thumbs img{width:72px;height:72px;object-fit:cover;border-radius:8px;border:1px solid var(--line);display:block}
 </style>
 </head>
 <body>
@@ -234,7 +240,8 @@ function mkDriver(id, name, vehicle, status, saldo, firstLoad, veh, rs, rc){
     veh: veh || {marca: '', modelo: '', anio: '', color: '', patente: ''}, danos: '',
     docs: {dni: true, selfie: true, licencia: true, cedula: true, seguro: true, cascos: vehicle === 'moto'},
     seguroVence: isoIn(90), licenciaVence: isoIn(400),
-    online: false, accepted: 0, completed: 0, cancelled: 0, ratingSum: rs || 0, ratingCount: rc || 0, blockReason: '', ganado: 0, cobrado: 0
+    online: false, accepted: 0, completed: 0, cancelled: 0, ratingSum: rs || 0, ratingCount: rc || 0, blockReason: '', ganado: 0, cobrado: 0,
+    bio: '', avatar: '', photoKeys: [], safeMode: false, reviewNote: '', reviewItems: []
   };
 }
 function defaultState(){
@@ -246,7 +253,7 @@ function defaultState(){
       nightPct: 20, nightFrom: 22, nightTo: 6, rainPct: 15, holidayPct: 20, demandPct: 10, demandMin: 3,
       commissionPct: 10, cashFee: 100, initialLoad: 5000, processorFeePct: 5,
       cancelWaitSec: 120, cancelRatePct: 25, cancelMinTrips: 10,
-      cancelFreeSec: 120, cancelMaxSec: 300, lateCancelFee: 300, nearKm: 3, posTtlSec: 45, targetSec: 60,
+      cancelFreeSec: 120, cancelMaxSec: 300, lateCancelFee: 300, nearKm: 3, posTtlSec: 45, targetSec: 60, posMaxSec: 600, startRadiusM: 5, endRadiusM: 50, marginCapM: 20, geofenceOn: 1, safeBonusPct: 5, safeGraceSec: 15,
       center: {lat: C0.lat, lng: C0.lng}, radiusKm: 4,
       holidays: ['01-01', '03-24', '04-02', '05-01', '05-25', '06-20', '07-09', '12-08', '12-25']
     },
@@ -349,7 +356,7 @@ function updateTop(){
 /* ---- transporte Firebase Realtime Database (REST + EventSource) ---- */
 function fbUrl(path){ return String(CFG.firebaseUrl).replace(/\/$/, '') + '/' + (CFG.root || 'street') + (path ? '/' + path : '') + '.json'; }
 function fbj(path, opts){ opts = opts || {}; opts.cache = 'no-store'; return fetch(fbUrl(path), opts).then(function(r){ if(!r.ok) throw new Error('http ' + r.status); return r.json(); }); }
-function ledgerKey(l){ return l.date + '_' + (l.tripId || l.driverId || 'x'); }
+function ledgerKey(l){ return l.date + '_' + (l.type || 'x') + '_' + (l.tripId || l.driverId || 'x'); }
 function idNum(id){ return parseInt(String(id).replace(/\D/g, ''), 10) || 0; }
 function toFb(sh){
   var o = {cfg: sh.cfg, sim: sh.sim, clients: sh.clients || {}, nextId: sh.nextId, drivers: {}, trips: {}, ledger: {}, pos: sh.pos || {}};
@@ -505,7 +512,8 @@ function cashBlockReason(d, price){
   return '';
 }
 function payBlockReason(d, t){ return isCash(t.pay) ? cashBlockReason(d, t.price) : ''; }
-function tripVisibleTo(t, d, ignoreDismiss){
+function tripVisibleTo(t, d, ignoreDismiss, ignoreCash){
+  if(!ignoreCash && isCash(t.pay) && cashBlockReason(d, t.price)) return false;
   if(t.vehicle !== d.vehicle) return false;
   if(!ignoreDismiss && (t.dismissedBy || []).indexOf(d.id) >= 0) return false;
   if(t.target && t.target !== d.id && nowMs() - t.createdAt <= S.cfg.targetSec * 1000) return false;
@@ -673,14 +681,22 @@ function onFix(p){
 }
 function onMeChanged(first){
   var me = ui.me;
-  if(S.role === 'pasajero' && !activeTripOfPassenger() && S.draft.fromAuto){
-    var f = S.draft.from;
-    if(!inZone(me)){ if(first) toast('Tu ubicacion esta fuera de la zona de servicio. Un administrador puede mover el centro de la zona.'); }
-    else if(!f || first || hav(f, me) > 0.03){
-      var pt = {lat: me.lat, lng: me.lng, label: 'Mi ubicacion'}; S.draft.from = pt; reverse(pt, 'Mi ubicacion');
-      if(S.draft.to) updateRoute(); save(); renderSoft(); return;
-    }
-  } else if(S.role === 'chofer') publishPos(false);
+  if(S.role === 'pasajero'){
+    if(!activeTripOfPassenger()){
+      if(S.draft.fromAuto){
+        var f = S.draft.from;
+        if(!inZone(me)){ if(first) toast('Tu ubicacion esta fuera de la zona de servicio. Un administrador puede mover el centro de la zona.'); }
+        else if(!f || first || hav(f, me) > 0.03){
+          var pt = {lat: me.lat, lng: me.lng, label: 'Mi ubicacion'}; S.draft.from = pt; reverse(pt, 'Mi ubicacion');
+          if(S.draft.to) updateRoute(); save(); renderSoft(); return;
+        }
+      }
+    } else publishClientPos(false);
+  } else if(S.role === 'chofer'){
+    publishPos(false);
+    var cd = curDriver();
+    if(cd && activeTripOfDriver(cd) && nowMs() - (ui.lastGeoRender || 0) > 3000){ ui.lastGeoRender = nowMs(); renderSoft(); return; }
+  }
   drawMap();
 }
 function simPos(d){
@@ -688,14 +704,19 @@ function simPos(d){
   return {lat: +(S.cfg.center.lat + km * Math.cos(a) / 111).toFixed(5), lng: +(S.cfg.center.lng + km * Math.sin(a) / 93.3).toFixed(5), real: false};
 }
 function publishPos(force){
-  var d = curDriver(); if(S.role !== 'chofer' || !d || !d.online) return;
-  var pt = ui.me ? {lat: ui.me.lat, lng: ui.me.lng, real: true} : simPos(d), cur = S.pos[d.id], now = nowMs();
+  var d = curDriver(); if(S.role !== 'chofer' || !d || !(d.online || activeTripOfDriver(d))) return;
+  var pt = ui.me ? {lat: ui.me.lat, lng: ui.me.lng, real: true, acc: Math.round(ui.me.acc || 0)} : simPos(d), cur = S.pos[d.id], now = nowMs();
   if(!force && cur && now - cur.t < 8000) return;
-  S.pos[d.id] = {lat: pt.lat, lng: pt.lng, t: now, real: pt.real}; save();
+  S.pos[d.id] = {lat: pt.lat, lng: pt.lng, t: now, real: pt.real, acc: pt.acc || 0, bg: (typeof document !== 'undefined' && document.hidden) ? 1 : 0}; save();
+}
+function publishClientPos(force){
+  var t = activeTripOfPassenger(); if(!t || !ui.me || t.status === 'buscando') return;
+  var cur = S.pos[CID], now = nowMs(); if(!force && cur && now - cur.t < 8000) return;
+  S.pos[CID] = {lat: ui.me.lat, lng: ui.me.lng, t: now, real: true, acc: Math.round(ui.me.acc || 0)}; save();
 }
 function livePos(t){
   var p = t.driverId ? S.pos[t.driverId] : null;
-  if(p && nowMs() - p.t < S.cfg.posTtlSec * 1000) return {lat: p.lat, lng: p.lng};
+  if(p) return {lat: p.lat, lng: p.lng, age: Math.round((nowMs() - p.t) / 1000), bg: !!p.bg};
   return t.driverStart || null;
 }
 function liveApproach(t){
@@ -707,12 +728,77 @@ function nearbyDrivers(origin){
   var out = [], o = origin || S.cfg.center;
   S.drivers.forEach(function(d){
     if(!d.online || !canWork(d) || activeTripOfDriver(d)) return;
-    var p = S.pos[d.id]; if(!p || nowMs() - p.t > S.cfg.posTtlSec * 1000) return;
+    var p = S.pos[d.id]; if(!p) return;
+    var age = (nowMs() - p.t) / 1000; if(age > S.cfg.posMaxSec) return;
     var km = hav(o, p); if(km > S.cfg.nearKm) return;
-    out.push({d: d, p: p, km: km, eta: etaMin(estKm(o, p))});
+    out.push({d: d, p: p, km: km, eta: etaMin(estKm(o, p)), age: Math.round(age), stale: age > S.cfg.posTtlSec});
   });
   return out.sort(function(a, b){ return a.km - b.km; });
 }
+/* ---- cercania para iniciar / finalizar ---- */
+function distM(a, b){ return hav(a, b) * 1000; }
+function geoNeed(r, a, b){ return r + Math.min(S.cfg.marginCapM, (a || 0) + (b || 0)); }
+function freshFix(cb){
+  var done = false;
+  function fin(m){ if(done) return; done = true; cb(m); }
+  if(ui.me && nowMs() - ui.me.t < 15000){ fin(ui.me); return; }
+  if(typeof navigator === 'undefined' || !navigator.geolocation){ fin(ui.me || null); return; }
+  var tm = setTimeout(function(){ fin(ui.me || null); }, 4000);
+  navigator.geolocation.getCurrentPosition(function(p){
+    clearTimeout(tm); ui.me = {lat: +p.coords.latitude.toFixed(5), lng: +p.coords.longitude.toFixed(5), acc: p.coords.accuracy, t: nowMs()}; fin(ui.me);
+  }, function(){ clearTimeout(tm); fin(ui.me || null); }, {enableHighAccuracy: true, maximumAge: 3000, timeout: 8000});
+}
+function startCheck(t, me){
+  if(!S.cfg.geofenceOn) return {ok: true};
+  if(!me) return {ok: false, msg: 'Necesitas el GPS activo para iniciar el viaje. Revisa el permiso de ubicacion.'};
+  var pp = S.pos[t.clientId], live = !!pp && nowMs() - pp.t < S.cfg.posTtlSec * 1000;
+  var tg = live ? pp : {lat: t.from.lat, lng: t.from.lng, acc: 0};
+  var dist = distM(me, tg), need = geoNeed(S.cfg.startRadiusM, me.acc, tg.acc);
+  return {ok: dist <= need, dist: dist, need: need, msg: 'Estas a ' + Math.round(dist) + ' m ' + (live ? 'del pasajero' : 'del punto de retiro') + '. Para iniciar el viaje tenes que estar a menos de ' + Math.round(need) + ' m.'};
+}
+function finishCheck(t, me){
+  if(!S.cfg.geofenceOn || t.finishRequested) return {ok: true, requested: !!t.finishRequested};
+  if(!me) return {ok: false, msg: 'Necesitas el GPS activo para finalizar el viaje. Revisa el permiso de ubicacion.'};
+  var dist = distM(me, t.to), need = geoNeed(S.cfg.endRadiusM, me.acc, 0);
+  return {ok: dist <= need, dist: dist, need: need, msg: 'Estas a ' + Math.round(dist) + ' m del destino. Para finalizar tenes que estar a menos de ' + Math.round(need) + ' m, o el pasajero tiene que solicitar la finalizacion.'};
+}
+/* ---- pantalla encendida y segundo plano ---- */
+var wl = null;
+function wantWake(){
+  if(S.role === 'chofer'){ var d = curDriver(); return !!d && (d.online || !!activeTripOfDriver(d)); }
+  if(S.role === 'pasajero'){ var t = activeTripOfPassenger(); return !!t && t.status !== 'buscando'; }
+  return false;
+}
+function syncWake(){
+  try {
+    if(typeof navigator === 'undefined' || !navigator.wakeLock) return;
+    if(wantWake() && !document.hidden){
+      if(!wl) navigator.wakeLock.request('screen').then(function(l){ wl = l; l.addEventListener('release', function(){ wl = null; }); }).catch(function(){});
+    } else if(wl){ wl.release(); wl = null; }
+  } catch(e) {}
+}
+function onVisibility(){
+  var d = S.role === 'chofer' ? curDriver() : null, a = d ? activeTripOfDriver(d) : null;
+  if(document.hidden){
+    if(a && a.safe && !a.safeBreakOpen){ a.safeBreakOpen = nowMs(); }
+    if(d && S.pos[d.id] && d.online) S.pos[d.id].bg = 1;
+    if(d) save();
+  } else {
+    if(a && a.safe && a.safeBreakOpen){
+      var away = (nowMs() - a.safeBreakOpen) / 1000; a.safeBreakOpen = 0;
+      if(away > S.cfg.safeGraceSec){ a.safeBreaks = (a.safeBreaks || 0) + 1; toast('Saliste de la app durante el viaje: se pierde la bonificacion de Viaje seguro'); }
+      save();
+    }
+    if(d) publishPos(true);
+    if(S.role === 'pasajero') publishClientPos(true);
+    syncWake(); render();
+  }
+}
+if(typeof document !== 'undefined' && document.addEventListener) document.addEventListener('visibilitychange', onVisibility);
+if(typeof window !== 'undefined' && window.addEventListener) window.addEventListener('beforeunload', function(e){
+  var d = S.role === 'chofer' ? curDriver() : null, a = d ? activeTripOfDriver(d) : null;
+  if(a && a.safe){ e.preventDefault(); e.returnValue = ''; }
+});
 function selectDriver(id){
   var d = id ? getDriver(id) : null;
   if(d && S.draft.driverId === d.id) d = null;
@@ -906,23 +992,6 @@ function deleteDriver(id){
   if(!confirm('Eliminar a ' + d.name + '? El dispositivo podra registrarse de nuevo.')) return;
   S.drivers = S.drivers.filter(function(x){ return x.id !== id; }); commit();
 }
-function registerDriver(){
-  var name = $('reg-name').value.trim();
-  if(!name){ toast('Escribi tu nombre'); return; }
-  var veh = {marca: $('reg-marca').value.trim(), modelo: $('reg-modelo').value.trim(), anio: $('reg-anio').value.trim(), color: $('reg-color').value.trim(), patente: $('reg-patente').value.trim().toUpperCase()};
-  if(!veh.marca || !veh.modelo || !veh.anio || !veh.patente){ toast('Completa marca, modelo, año y patente del vehiculo'); return; }
-  var norm = function(x){ return String(x || '').replace(/\s+/g, '').toUpperCase(); };
-  if(S.drivers.some(function(x){ return x.deviceId === CID; })){ toast('Este dispositivo ya tiene un chofer registrado'); return; }
-  if(S.drivers.some(function(x){ return x.veh && norm(x.veh.patente) === norm(veh.patente); })){ toast('Esa patente ya esta registrada'); return; }
-  var d = mkDriver(uid('d'), name, $('reg-veh').value, 'pendiente', 0, false, veh, 0, 0);
-  d.danos = $('reg-danos').value.trim();
-  ['dni', 'selfie', 'licencia', 'cedula', 'seguro', 'cascos'].forEach(function(k){ d.docs[k] = $('reg-' + k).checked; });
-  d.licenciaVence = $('reg-lic').value; d.seguroVence = $('reg-seg').value;
-  if(!d.licenciaVence || !d.seguroVence){ toast('Completa las fechas de vencimiento'); return; }
-  d.deviceId = CID; S.drivers.push(d); ui.myDrv = d.id; wr(localStorage, KEY + '_mydrv', d.id);
-  toast('Registro enviado. Un administrador lo va a revisar.');
-  commit();
-}
 function toggleOnline(){
   var d = curDriver(); if(!d) return;
   if(!canWork(d)){ toast('No podes conectarte: revisa tu estado y tus documentos'); return; }
@@ -956,6 +1025,8 @@ function acceptTrip(tid){
   if(t.vehicle !== d.vehicle){ toast('Este pedido es para otro tipo de vehiculo'); return; }
   if(!tripVisibleTo(t, d, true)){ toast('Este pedido es para otro chofer'); return; }
   var why = payBlockReason(d, t); if(why){ toast(why); return; }
+  t.safe = !!d.safeMode; t.safeBreaks = 0;
+  if(t.safe){ try { if(document.documentElement.requestFullscreen) document.documentElement.requestFullscreen(); } catch(e) {} }
   t.driverId = d.id; t.status = 'aceptado'; t.acceptedAt = nowMs(); d.accepted++; t.seenAccept = false;
   var lp0 = S.pos[d.id]; t.driverStart = (lp0 && nowMs() - lp0.t < S.cfg.posTtlSec * 1000) ? {lat: lp0.lat, lng: lp0.lng} : startPos(t);
   var km = estKm(t.driverStart, t.from);
@@ -964,9 +1035,30 @@ function acceptTrip(tid){
   ui.mapSig = '';
   commit();
 }
-function startTrip(tid){ var t = getTrip(tid); if(t && t.status === 'aceptado'){ t.status = 'en_curso'; ui.mapSig = ''; commit(); } }
+function startTrip(tid){
+  var t0 = getTrip(tid); if(!t0 || t0.status !== 'aceptado') return;
+  var go = function(me){
+    var t = getTrip(tid); if(!t || t.status !== 'aceptado') return;
+    var c = startCheck(t, me); if(!c.ok){ toast(c.msg); renderSoft(); return; }
+    t.status = 'en_curso'; t.startedAt = nowMs(); ui.mapSig = ''; commit();
+  };
+  if(!S.cfg.geofenceOn) go(ui.me); else freshFix(go);
+}
 function finishTrip(tid){
-  var t = getTrip(tid); if(!t || t.status !== 'en_curso') return;
+  var t0 = getTrip(tid); if(!t0 || t0.status !== 'en_curso') return;
+  var go = function(me){
+    var t = getTrip(tid); if(!t || t.status !== 'en_curso') return;
+    var c = finishCheck(t, me); if(!c.ok){ toast(c.msg); renderSoft(); return; }
+    doFinish(t);
+  };
+  if(!S.cfg.geofenceOn || t0.finishRequested) go(ui.me); else freshFix(go);
+}
+function requestFinish(tid){
+  var t = getTrip(tid); ui.modal = null;
+  if(!t || t.status !== 'en_curso') { render(); return; }
+  t.finishRequested = nowMs(); toast('Solicitud enviada: el chofer ya puede finalizar el viaje'); commit();
+}
+function doFinish(t){
   var d = getDriver(t.driverId);
   t.status = 'completado'; t.finishedAt = nowMs(); d.completed++;
   var comm = commissionFor(t.price, t.pay);
@@ -974,11 +1066,18 @@ function finishTrip(tid){
   var net = t.price - comm;
   if(isCash(t.pay)) d.saldo -= comm; else d.cobrado = (d.cobrado || 0) + net;
   d.ganado = (d.ganado || 0) + net;
+  var bonus = (t.safe && !(t.safeBreaks > 0)) ? Math.round(t.price * S.cfg.safeBonusPct / 100) : 0;
+  if(bonus){
+    if(isCash(t.pay)) d.saldo += bonus; else d.cobrado = (d.cobrado || 0) + bonus;
+    d.ganado += bonus; t.bonus = bonus;
+    S.ledger.push({type: 'bonificacion', date: nowMs(), tripId: t.id, driverId: d.id, amount: bonus});
+  }
   t.commission = comm; t.net = net; t.fee = fee;
   S.ledger.push({type: 'comision', date: nowMs(), tripId: t.id, driverId: d.id, pay: t.pay, price: t.price, commission: comm, fee: fee});
   toast(isCash(t.pay)
     ? 'Viaje finalizado. Cobra ' + fmt(t.price) + ' (' + payLabel(t.pay).toLowerCase() + '). Comision descontada del saldo: ' + fmt(comm)
     : 'Pago con tarjeta recibido: ' + fmt(net) + ' acreditados (comision ' + fmt(comm) + ')');
+  if(bonus) toast('Viaje seguro completado: bonificacion de ' + fmt(bonus) + ' acreditada');
   ui.mapSig = '';
   commit();
   var sh = $('sheet'); if(sh) sh.scrollTop = 0;
@@ -999,10 +1098,18 @@ function cancelByDriver(tid){
 function setAdminTab(t){ S.adminTab = t; commit(); }
 function setStatus(id, st){
   var d = getDriver(id); if(!d) return;
-  if(st === 'aprobado' && !docsComplete(d)){ toast('Faltan documentos obligatorios'); return; }
-  if(st === 'aprobado' && !docsVigentes(d)){ toast('Hay documentos vencidos'); return; }
+  if(st === 'aprobado' && (!docsComplete(d) || !docsVigentes(d))){
+    ui.rev = ui.rev || {}; ui.rev[id] = {items: missingItems(d), note: (ui.rev[id] && ui.rev[id].note) || ''};
+    toast('Faltan documentos o hay vencidos: usa "Pedir actualizacion" para avisarle al chofer'); render(); return;
+  }
+  if(st === 'rechazado'){
+    var rsn = ((ui.rev && ui.rev[id] && ui.rev[id].note) || '').trim();
+    if(!rsn){ toast('Escribi el motivo en el mensaje para el chofer'); return; }
+    d.blockReason = rsn;
+  }
   if(st === 'aprobado' && d.status === 'bloqueado'){ d.cancelled = 0; d.accepted = d.completed; }
-  d.status = st; d.blockReason = st === 'bloqueado' ? 'Bloqueado por el administrador' : '';
+  d.status = st; if(st === 'bloqueado') d.blockReason = 'Bloqueado por el administrador'; else if(st !== 'rechazado') d.blockReason = '';
+  if(st === 'aprobado'){ d.reviewNote = ''; d.reviewItems = []; }
   if(st !== 'aprobado') d.online = false;
   commit();
 }
@@ -1051,8 +1158,8 @@ function pin(pt, cls){
 }
 var SVG_CAR = '<svg viewBox="0 0 24 24"><path d="M3 15l2-6a2 2 0 0 1 2-1.5h10a2 2 0 0 1 2 1.5l2 6v4h-2.5v-2h-13v2H3z"/><circle cx="7.5" cy="14.5" r="1"/><circle cx="16.5" cy="14.5" r="1"/></svg>';
 var SVG_MOTO = '<svg viewBox="0 0 24 24"><circle cx="6" cy="16" r="3"/><circle cx="18" cy="16" r="3"/><path d="M6 16l4-7h4l3 7M10 9L9 7H7M13 9l1.5-2.5H17"/></svg>';
-function driverMarker(d, p, sel){
-  return L.marker([p.lat, p.lng], {icon: L.divIcon({className: '', html: '<div class="dm' + (sel ? ' sel' : '') + '">' + (d.vehicle === 'moto' ? SVG_MOTO : SVG_CAR) + '</div>', iconSize: [34, 34], iconAnchor: [17, 17]}), zIndexOffset: sel ? 1000 : 500});
+function driverMarker(d, p, sel, stale){
+  return L.marker([p.lat, p.lng], {icon: L.divIcon({className: '', html: '<div class="dm' + (sel ? ' sel' : '') + (stale ? ' stale' : '') + '">' + (d.vehicle === 'moto' ? SVG_MOTO : SVG_CAR) + '</div>', iconSize: [34, 34], iconAnchor: [17, 17]}), zIndexOffset: sel ? 1000 : 500});
 }
 function drawMap(){
   if(S.role === 'admin' || S.mapSize === 0) return;
@@ -1078,8 +1185,8 @@ function drawMap(){
     if(dd && dd.online) S.trips.forEach(function(t){ if(t.status === 'buscando' && tripVisibleTo(t, dd, true)){ pin(t.from, 'r').addTo(layer); pts.push([t.from.lat, t.from.lng]); } });
   }
   if(S.role === 'pasajero'){
-    if(act){ var lp = livePos(act); if(lp && (act.status === 'aceptado' || act.status === 'en_curso') && getDriver(act.driverId)) driverMarker(getDriver(act.driverId), lp, true).addTo(layer); }
-    else nearbyDrivers(S.draft.from || ui.me || S.cfg.center).forEach(function(n){ var mk = driverMarker(n.d, n.p, S.draft.driverId === n.d.id); mk.on('click', function(){ selectDriver(n.d.id); }); mk.addTo(layer); });
+    if(act){ var lp = livePos(act); if(lp && (act.status === 'aceptado' || act.status === 'en_curso') && getDriver(act.driverId)) driverMarker(getDriver(act.driverId), lp, true, lp.age > S.cfg.posTtlSec).addTo(layer); }
+    else nearbyDrivers(S.draft.from || ui.me || S.cfg.center).forEach(function(n){ var mk = driverMarker(n.d, n.p, S.draft.driverId === n.d.id, n.stale); mk.on('click', function(){ selectDriver(n.d.id); }); mk.addTo(layer); });
     if(ui.me && (!S.draft.from || hav(S.draft.from, ui.me) > 0.03)) L.marker([ui.me.lat, ui.me.lng], {icon: L.divIcon({className: '', html: '<div class="pin me"></div>', iconSize: [16, 16], iconAnchor: [8, 8]}), zIndexOffset: 900}).addTo(layer);
   } else if(S.role === 'chofer'){
     var cd = curDriver(), me = ui.me || (cd && S.pos[cd.id]);
@@ -1098,7 +1205,215 @@ function drawMap(){
 var SVG_FROM = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.2"/></svg>';
 var SVG_TO = '<svg viewBox="0 0 24 24"><path d="M12 21s-6.5-6-6.5-11a6.5 6.5 0 0 1 13 0c0 5-6.5 11-6.5 11z"/><circle cx="12" cy="10" r="2.3"/></svg>';
 function brand(sub){ return ''; }
-function statusTag(st){ var cls = st === 'aprobado' ? '' : (st === 'pendiente' ? 'warn' : 'bad'); return '<span class="tag ' + cls + '">' + st + '</span>'; }
+/* ---------- imagen del vehiculo, perfil, revision ---------- */
+function norm0(x){ return String(x || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, ''); }
+var COLORS = [['blanc', '#f4f4f2'], ['negr', '#222428'], ['gris', '#8a8d91'], ['plat', '#c3c6ca'], ['roj', '#c1272d'], ['celest', '#6bb4e6'], ['azul', '#2a4ea0'], ['verd', '#2f7d4f'], ['amarill', '#f0c52b'], ['naranj', '#e8832a'], ['bord', '#7a1426'], ['beige', '#d8c7a3'], ['marron', '#6b4a2f'], ['dorad', '#c5a24a'], ['violet', '#6b3fa0'], ['rosa', '#e58aa8']];
+function colorHex(txt){ var t = norm0(txt); for(var i = 0; i < COLORS.length; i++) if(t.indexOf(COLORS[i][0]) >= 0) return COLORS[i][1]; return '#8a8d91'; }
+var KINDS = {
+  pickup: ['hilux', 'amarok', 'ranger', 's10', 'frontier', 'toro', 'saveiro', 'strada', 'montana', 'oroch', 'd-max', 'dmax', 'l200', 'np300'],
+  van: ['kangoo', 'partner', 'berlingo', 'fiorino', 'doblo', 'trafic', 'master', 'ducato', 'sprinter', 'hiace', 'transit', 'boxer'],
+  suv: ['ecosport', 'tracker', 'duster', 'kicks', 'taos', 't-cross', 'tcross', 'creta', 'hr-v', 'hrv', 'rav4', 'compass', 'renegade', '2008', '3008', 'captur', 'sportage', 'tiguan', 'territory', 'pulse', 'nivus'],
+  sedan: ['cronos', 'logan', 'siena', 'voyage', 'virtus', 'corolla', 'cruze', 'vento', 'versa', 'accord', 'civic', 'prisma', 'classic', 'focus', 'fluence', 'sentra', 'jetta', 'megane']
+};
+var SCOOTERS = ['biz', 'vespa', 'pcx', 'elite', 'activa', 'scooter', 'nmax', 'forza', 'dio', 'vision', 'agility', 'xmax', 'beat', 'spacy'];
+function bodyKind(d){
+  var t = norm0(((d.veh || {}).marca || '') + ' ' + ((d.veh || {}).modelo || ''));
+  if(d.vehicle === 'moto'){ for(var m = 0; m < SCOOTERS.length; m++) if(t.indexOf(SCOOTERS[m]) >= 0) return 'scooter'; return 'street'; }
+  for(var k in KINDS){ for(var i = 0; i < KINDS[k].length; i++) if(t.indexOf(KINDS[k][i]) >= 0) return k; }
+  return 'hatch';
+}
+function vehImg(d, w){
+  w = w || 46; var col = colorHex((d.veh || {}).color), ink = '#1b0a0f', kind = bodyKind(d), g = '';
+  var win = '#d8ecf5';
+  if(d.vehicle === 'moto'){
+    g += '<circle cx="16" cy="29" r="8" fill="none" stroke="#1d1d1d" stroke-width="3"/><circle cx="64" cy="29" r="8" fill="none" stroke="#1d1d1d" stroke-width="3"/><circle cx="16" cy="29" r="2" fill="#bbb"/><circle cx="64" cy="29" r="2" fill="#bbb"/>';
+    if(kind === 'scooter'){
+      g += '<path d="M54 12 L62 11 L65 29 L57 29 Z" fill="' + col + '" stroke="' + ink + '" stroke-width="1.2"/><path d="M18 23 H54 V28 H18 Z" fill="' + col + '" stroke="' + ink + '" stroke-width="1.2"/><path d="M8 18 Q18 12 28 17 V23 H8 Z" fill="' + col + '" stroke="' + ink + '" stroke-width="1.2"/><path d="M30 17 H46" stroke="#222" stroke-width="3" stroke-linecap="round"/><path d="M56 11 L60 6 H66" stroke="#222" stroke-width="2.5" fill="none" stroke-linecap="round"/>';
+    } else {
+      g += '<path d="M16 29 L29 18 H46 L58 24 L64 29" fill="none" stroke="#333" stroke-width="2.5" stroke-linejoin="round"/><rect x="30" y="20" width="16" height="7" fill="#555"/><path d="M30 14 Q38 9 47 15 L45 19 H29 Z" fill="' + col + '" stroke="' + ink + '" stroke-width="1.2"/><path d="M20 16 H33" stroke="#222" stroke-width="3.5" stroke-linecap="round"/><path d="M64 29 L57 12 M54 11 L60 9 H65" stroke="#222" stroke-width="2.5" fill="none" stroke-linecap="round"/>';
+    }
+  } else {
+    var body = {
+      hatch: 'M5 30 V24 Q5 20 10 19 L18 17 L25 9 Q27 7 31 7 H50 Q54 7 57 10 L63 17 L71 19 Q76 20 76 25 V30 Z',
+      sedan: 'M3 30 V24 Q3 20 8 19 L22 17 L30 9 H48 L56 17 L72 19 Q77 20 77 25 V30 Z',
+      suv: 'M5 31 V22 Q5 18 10 17 L16 16 L22 7 H56 Q59 7 62 11 L66 17 L72 18 Q76 19 76 24 V31 Z',
+      pickup: 'M4 31 V24 Q4 20 9 19 L16 18 L22 9 H40 L46 18 H76 V31 Z',
+      van: 'M4 31 V10 Q4 7 8 7 H52 L62 17 L74 19 Q77 20 77 24 V31 Z'
+    }[kind];
+    var wins = {
+      hatch: 'M27 10 H38 V17 H22 Z M41 10 H50 Q52 10 54 12 L58 17 H41 Z',
+      sedan: 'M31 10.5 H39 V17 H25 Z M42 10.5 H47 L53 17 H42 Z',
+      suv: 'M24 9.5 H38 V16 H19 Z M41 9.5 H55 L60 16 H41 Z',
+      pickup: 'M24 11 H36 L40 17 H19 Z',
+      van: 'M54 11 L60 17 H54 Z M10 10 H26 V17 H10 Z'
+    }[kind];
+    g += '<path d="' + body + '" fill="' + col + '" stroke="' + ink + '" stroke-width="1.2" stroke-linejoin="round"/>';
+    if(kind === 'pickup') g += '<path d="M48 18 H76 V22 H48 Z" fill="#000" opacity=".18"/>';
+    g += '<path d="' + wins + '" fill="' + win + '" stroke="' + ink + '" stroke-width=".8"/>';
+    g += '<circle cx="20" cy="31" r="6.2" fill="#1d1d1d"/><circle cx="20" cy="31" r="2.4" fill="#bbb"/><circle cx="60" cy="31" r="6.2" fill="#1d1d1d"/><circle cx="60" cy="31" r="2.4" fill="#bbb"/>';
+  }
+  return '<span class="vimg"><svg viewBox="0 0 80 40" width="' + w + '" height="' + Math.round(w / 2) + '" aria-hidden="true">' + g + '</svg></span>';
+}
+function readImage(file, max, q, cb){
+  var fr = new FileReader();
+  fr.onload = function(){
+    var im = new Image();
+    im.onload = function(){
+      var r = Math.min(1, max / Math.max(im.width, im.height)), c = document.createElement('canvas');
+      c.width = Math.round(im.width * r); c.height = Math.round(im.height * r);
+      c.getContext('2d').drawImage(im, 0, 0, c.width, c.height); cb(c.toDataURL('image/jpeg', q));
+    };
+    im.src = fr.result;
+  };
+  fr.readAsDataURL(file);
+}
+var DOC_KEYS = ['dni', 'selfie', 'licencia', 'cedula', 'seguro', 'cascos'];
+var DOC_LABEL = {dni: 'Foto del DNI', selfie: 'Selfie para comparar con el DNI', licencia: 'Foto de la licencia', cedula: 'Foto del vehiculo y cedula verde', seguro: 'Foto del seguro', cascos: 'Foto de ambos cascos (motos)'};
+var REV_LABEL = {dni: 'Foto del DNI', selfie: 'Selfie con el DNI', licencia: 'Foto de la licencia', cedula: 'Foto del vehiculo y cedula verde', seguro: 'Foto del seguro', cascos: 'Foto de ambos cascos', vehiculo: 'Datos del vehiculo (marca, modelo, año, patente)', licencia_vence: 'Fecha de vencimiento de la licencia', seguro_vence: 'Fecha de vencimiento del seguro'};
+var REV_KEYS = ['dni', 'selfie', 'licencia', 'cedula', 'seguro', 'cascos', 'vehiculo', 'licencia_vence', 'seguro_vence'];
+function formFromDriver(d){
+  var f = {name: '', veh: 'auto', marca: '', modelo: '', anio: '', color: '', patente: '', danos: '', bio: '', safeMode: false, lic: isoIn(365), seg: isoIn(180), docs: {}, photos: {}, avatar: ''};
+  DOC_KEYS.forEach(function(k){ f.docs[k] = false; });
+  if(d){
+    var v = d.veh || {};
+    f.name = d.name; f.veh = d.vehicle; f.marca = v.marca || ''; f.modelo = v.modelo || ''; f.anio = v.anio || ''; f.color = v.color || ''; f.patente = v.patente || '';
+    f.danos = d.danos || ''; f.bio = d.bio || ''; f.safeMode = !!d.safeMode; f.lic = d.licenciaVence || ''; f.seg = d.seguroVence || '';
+    DOC_KEYS.forEach(function(k){ f.docs[k] = !!d.docs[k]; });
+  }
+  return f;
+}
+function fget(){ if(!ui.form) ui.form = formFromDriver(curDriver()); return ui.form; }
+function fset(k, v){ var f = fget(); if(k.indexOf('docs.') === 0) f.docs[k.slice(5)] = v; else f[k] = v; }
+function updPrev(){ var el = $('vprev'), f = fget(); if(el) el.innerHTML = vehImg({vehicle: f.veh, veh: {marca: f.marca, modelo: f.modelo, color: f.color}}, 76); }
+function pickPhoto(key, inp){
+  var file = inp.files && inp.files[0]; if(!file) return;
+  readImage(file, key === 'avatar' ? 160 : 900, key === 'avatar' ? 0.72 : 0.7, function(url){
+    var f = fget(); if(key === 'avatar') f.avatar = url; else { f.photos[key] = url; f.docs[key] = true; }
+    render();
+  });
+}
+function savePhoto(id, key, url){
+  if(SYNC.mode === 'fb' && SYNC.server) fbj('photos/' + id + '/' + key, {method: 'PUT', body: JSON.stringify(url)}).catch(function(){ toast('No se pudo subir una foto. Reintenta.'); });
+  else { var m = rd(localStorage, 'street_photos') || {}; (m[id] = m[id] || {})[key] = url; wr(localStorage, 'street_photos', m); }
+}
+function loadPhotos(id){
+  ui.photos = ui.photos || {};
+  if(SYNC.mode === 'fb' && SYNC.server) fbj('photos/' + id).then(function(o){ ui.photos[id] = o || {}; render(); }).catch(function(){ toast('No se pudieron cargar las fotos'); });
+  else { ui.photos[id] = (rd(localStorage, 'street_photos') || {})[id] || {}; render(); }
+}
+function profileForm(d, title){
+  var f = fget(), req = d ? (d.reviewItems || []) : [], h = '<h2>' + title + '</h2>';
+  function mark(k){ return req.indexOf(k) >= 0 ? ' <span class="tag warn">Pedido por el administrador</span>' : ''; }
+  function inp(k, label, type, ph, extra){ return '<label>' + label + mark(extra || '') + '</label><input type="' + (type || 'text') + '" value="' + esc(f[k]) + '" placeholder="' + (ph || '') + '" oninput="fset(\'' + k + '\',this.value);updPrev()" autocomplete="off">'; }
+  var av = f.avatar || (d && d.avatar) || '';
+  h += '<div class="dhead"><div class="avatar">' + (av ? '<img src="' + av + '" alt="">' : esc((f.name || '?').charAt(0).toUpperCase())) + '</div><div><label class="fbtn">Subir foto de perfil<input type="file" accept="image/*" style="display:none" onchange="pickPhoto(\'avatar\',this)"></label><div class="muted">La ven los pasajeros</div></div></div>';
+  h += '<label>Nombre y apellido</label><input type="text" value="' + esc(f.name) + '" oninput="fset(\'name\',this.value)" autocomplete="off">';
+  h += '<label>Descripcion (opcional, hasta 140 caracteres)</label><input type="text" maxlength="140" value="' + esc(f.bio) + '" placeholder="Ej: Conductor con 10 años de experiencia, auto con aire" oninput="fset(\'bio\',this.value)" autocomplete="off">';
+  h += '<label>Vehiculo' + mark('vehiculo') + '</label><select onchange="fset(\'veh\',this.value);render()"><option value="auto"' + (f.veh === 'auto' ? ' selected' : '') + '>Auto</option><option value="moto"' + (f.veh === 'moto' ? ' selected' : '') + '>Moto</option></select>';
+  h += inp('marca', 'Marca', 'text', 'Ej: Volkswagen') + inp('modelo', 'Modelo', 'text', 'Ej: Gol Trend') + inp('anio', 'Año', 'number', '2016') + inp('color', 'Color', 'text', 'Ej: Gris') + inp('patente', 'Patente', 'text', 'AB 123 CD');
+  h += '<div style="margin:10px 0" class="muted">Vista previa del vehiculo: <span id="vprev">' + vehImg({vehicle: f.veh, veh: {marca: f.marca, modelo: f.modelo, color: f.color}}, 76) + '</span></div>';
+  h += '<label>Desperfectos o daños del vehiculo (si no tiene, dejalo vacio)</label><input type="text" value="' + esc(f.danos) + '" placeholder="Ej: raspon en paragolpes trasero" oninput="fset(\'danos\',this.value)" autocomplete="off">';
+  h += '<h3>Documentacion (la foto es opcional en esta version)</h3>';
+  DOC_KEYS.forEach(function(k){
+    if(k === 'cascos' && f.veh !== 'moto') return;
+    var has = !!f.photos[k] || (d && (d.photoKeys || []).indexOf(k) >= 0);
+    h += '<div class="check"><input type="checkbox" ' + (f.docs[k] ? 'checked' : '') + ' onchange="fset(\'docs.' + k + '\',this.checked)"><span>' + DOC_LABEL[k] + mark(k) + '<br><label class="fbtn">' + (has ? 'Cambiar foto' : 'Subir foto') + '<input type="file" accept="image/*" style="display:none" onchange="pickPhoto(\'' + k + '\',this)"></label>' + (has ? ' <span class="tag good">foto cargada</span>' : '') + '</span></div>';
+  });
+  h += '<label>Vencimiento de la licencia' + mark('licencia_vence') + '</label><input type="date" value="' + esc(f.lic) + '" oninput="fset(\'lic\',this.value)"><label>Vencimiento del seguro' + mark('seguro_vence') + '</label><input type="date" value="' + esc(f.seg) + '" oninput="fset(\'seg\',this.value)">';
+  h += '<div class="check"><input type="checkbox" ' + (f.safeMode ? 'checked' : '') + ' onchange="fset(\'safeMode\',this.checked)"><span><b>Viaje seguro</b> (opcional): durante un viaje no minimizas ni cerras la app y recibis ' + S.cfg.safeBonusPct + '% de bonificacion.</span></div>';
+  if(d && d.status === 'aprobado') h += '<div class="note">Si cambias el vehiculo, la patente, los documentos o las fechas, tu cuenta vuelve a revision y no recibis pedidos hasta que se apruebe.</div>';
+  h += '<button class="btn green" onclick="saveProfile()">' + (!d ? 'Enviar registro' : (d.status === 'correccion' ? 'Reenviar registro' : 'Guardar cambios')) + '</button>';
+  if(d && d.status !== 'correccion') h += '<button class="btn ghost" onclick="ui.editProfile=false;ui.form=null;render()">Cancelar</button>';
+  return h;
+}
+function saveProfile(){
+  var f = fget(), d = curDriver();
+  var norm = function(x){ return String(x || '').replace(/\s+/g, '').toUpperCase(); };
+  if(!f.name.trim()){ toast('Escribi tu nombre'); return; }
+  if(!f.marca.trim() || !f.modelo.trim() || !String(f.anio).trim() || !f.patente.trim()){ toast('Completa marca, modelo, año y patente del vehiculo'); return; }
+  if(!f.lic || !f.seg){ toast('Completa las fechas de vencimiento'); return; }
+  if(d && activeTripOfDriver(d)){ toast('Termina el viaje en curso antes de editar'); return; }
+  if(!d && S.drivers.some(function(x){ return x.deviceId === CID; })){ toast('Este dispositivo ya tiene un chofer registrado'); return; }
+  if(S.drivers.some(function(x){ return x !== d && x.veh && norm(x.veh.patente) === norm(f.patente); })){ toast('Esa patente ya esta registrada'); return; }
+  var veh = {marca: f.marca.trim(), modelo: f.modelo.trim(), anio: String(f.anio).trim(), color: f.color.trim(), patente: f.patente.trim().toUpperCase()};
+  var isNew = !d, sensitive = false;
+  if(isNew){ d = mkDriver(uid('d'), f.name.trim(), f.veh, 'pendiente', 0, false, veh, 0, 0); d.deviceId = CID; S.drivers.push(d); ui.myDrv = d.id; wr(localStorage, KEY + '_mydrv', d.id); }
+  else {
+    sensitive = f.veh !== d.vehicle || norm(veh.patente) !== norm(d.veh.patente) || veh.marca !== d.veh.marca || veh.modelo !== d.veh.modelo || String(veh.anio) !== String(d.veh.anio) ||
+      f.lic !== d.licenciaVence || f.seg !== d.seguroVence || DOC_KEYS.some(function(k){ return !!f.docs[k] !== !!d.docs[k]; }) || Object.keys(f.photos).length > 0;
+  }
+  d.name = f.name.trim(); d.vehicle = f.veh; d.veh = veh; d.danos = f.danos.trim(); d.bio = f.bio.trim().slice(0, 140); d.safeMode = !!f.safeMode;
+  if(f.avatar) d.avatar = f.avatar;
+  DOC_KEYS.forEach(function(k){ d.docs[k] = !!f.docs[k]; });
+  if(d.vehicle !== 'moto') d.docs.cascos = false;
+  d.licenciaVence = f.lic; d.seguroVence = f.seg; d.photoKeys = d.photoKeys || [];
+  Object.keys(f.photos).forEach(function(k){ savePhoto(d.id, k, f.photos[k]); if(d.photoKeys.indexOf(k) < 0) d.photoKeys.push(k); });
+  var msg = 'Cambios guardados';
+  if(isNew) msg = 'Registro enviado. Un administrador lo va a revisar.';
+  else if(d.status === 'correccion'){ d.status = 'pendiente'; d.reviewNote = ''; d.reviewItems = []; msg = 'Registro reenviado. Un administrador lo va a revisar.'; }
+  else if(sensitive && d.status === 'aprobado'){ d.status = 'pendiente'; d.online = false; msg = 'Cambios enviados a revision: no recibis pedidos hasta que se aprueben.'; }
+  ui.form = null; ui.editProfile = false; toast(msg); commit();
+}
+function toggleSafe(){
+  var d = curDriver(); if(!d) return;
+  if(activeTripOfDriver(d)){ toast('No podes cambiar Viaje seguro durante un viaje'); render(); return; }
+  d.safeMode = !d.safeMode; commit();
+}
+function missingItems(d){
+  var m = docsRequired(d).filter(function(k){ return !d.docs[k]; }), t = todayISO();
+  if(!d.licenciaVence || d.licenciaVence < t) m.push('licencia_vence');
+  if(!d.seguroVence || d.seguroVence < t) m.push('seguro_vence');
+  return m;
+}
+function revOf(d){ ui.rev = ui.rev || {}; if(!ui.rev[d.id]) ui.rev[d.id] = {items: missingItems(d), note: ''}; return ui.rev[d.id]; }
+function revSet(id, k, v){ var r = ui.rev[id], i = r.items.indexOf(k); if(v && i < 0) r.items.push(k); if(!v && i >= 0) r.items.splice(i, 1); }
+function requestUpdate(id){
+  var d = getDriver(id), r = ui.rev && ui.rev[id]; if(!d || !r) return;
+  var note = (r.note || '').trim();
+  if(!r.items.length && !note){ toast('Marca que tiene que corregir o escribi un mensaje'); return; }
+  d.status = 'correccion'; d.reviewItems = r.items.slice(); d.reviewNote = note; d.online = false; ui.rev[id] = null;
+  toast('Pedido de actualizacion enviado al chofer'); commit();
+}
+function reviewBox(d){
+  var r = revOf(d), h = '<h3>Revision del registro</h3><p class="muted">Marca lo que el chofer tiene que corregir o subir y escribi un mensaje. Va a verlo en su app sin que se rechace el registro.</p>';
+  REV_KEYS.forEach(function(k){
+    if(k === 'cascos' && d.vehicle !== 'moto') return;
+    h += '<div class="check"><input type="checkbox" ' + (r.items.indexOf(k) >= 0 ? 'checked' : '') + ' onchange="revSet(\'' + d.id + '\',\'' + k + '\',this.checked)"><span>' + REV_LABEL[k] + (missingItems(d).indexOf(k) >= 0 ? ' <span class="tag bad">falta</span>' : '') + '</span></div>';
+  });
+  h += '<label>Mensaje para el chofer (tambien es el motivo si rechazas)</label><input type="text" value="' + esc(r.note) + '" placeholder="Ej: La foto del seguro no se ve bien" oninput="ui.rev[\'' + d.id + '\'].note=this.value" autocomplete="off">';
+  h += '<button class="btn sm" onclick="requestUpdate(\'' + d.id + '\')">Pedir actualizacion</button><button class="btn sm green" onclick="setStatus(\'' + d.id + '\',\'aprobado\')">Aprobar</button><button class="btn sm bad" onclick="setStatus(\'' + d.id + '\',\'rechazado\')">Rechazar</button>';
+  return h;
+}
+function adminExtras(d){
+  var h = '';
+  if(d.bio) h += '<div class="kv"><span>Descripcion</span><b>' + esc(d.bio) + '</b></div>';
+  if(d.safeMode) h += '<div class="kv"><span>Viaje seguro</span><b><span class="tag good">Activado</span></b></div>';
+  if(d.status === 'correccion') h += '<div class="note">Esperando que el chofer actualice: ' + (d.reviewItems || []).map(function(k){ return esc(REV_LABEL[k] || k); }).join(', ') + (d.reviewNote ? ' · "' + esc(d.reviewNote) + '"' : '') + '</div>';
+  var n = (d.photoKeys || []).length;
+  if(n || d.avatar) h += '<button class="btn sm ghost" onclick="loadPhotos(\'' + d.id + '\')">Ver fotos (' + (n + (d.avatar ? 1 : 0)) + ')</button>';
+  var ph = ui.photos && ui.photos[d.id];
+  if(ph){
+    h += '<div class="thumbs">' + (d.avatar ? '<div><img src="' + d.avatar + '" alt=""><br>Perfil</div>' : '');
+    Object.keys(ph).forEach(function(k){ h += '<div><img src="' + ph[k] + '" alt=""><br>' + esc(k) + '</div>'; });
+    h += '</div>';
+  }
+  return h;
+}
+function ackTutorial(){ var d = curDriver(); if(d) wr(localStorage, KEY + '_tut_' + d.id, 1); ui.modal = null; render(); }
+function modalTutorial(){
+  var c = S.cfg;
+  var h = '<h2>Como funciona el sistema</h2><ol style="padding-left:18px;margin:0 0 12px;font-size:14px;line-height:1.5">' +
+    '<li><b>Registro:</b> un administrador revisa tus datos. Si falta algo, te avisa que tenes que actualizar (no se rechaza el registro).</li>' +
+    '<li><b>Primera carga de ' + fmt(c.initialLoad) + ':</b> es saldo prepago, no retirable. <b>Hasta que la hagas no te aparecen los pedidos en efectivo ni transferencia</b>: solo ves pedidos con tarjeta.</li>' +
+    '<li><b>Efectivo y transferencia:</b> le cobras vos al pasajero. La plataforma descuenta ' + fmt(c.cashFee) + ' fijos de tu saldo por viaje. Si el saldo no alcanza, tampoco recibis esos pedidos hasta recargar.</li>' +
+    '<li><b>Tarjeta:</b> se cobra en la app. La comision es ' + c.commissionPct + '% y el resto se acredita a tu cuenta.</li>' +
+    '<li><b>Iniciar y finalizar:</b> inicias el viaje cuando estas junto al pasajero (a ' + c.startRadiusM + ' m o menos, con el margen del GPS) y lo finalizas a ' + c.endRadiusM + ' m o menos del destino. Si el pasajero baja antes, te manda una solicitud para finalizar.</li>' +
+    '<li><b>Cancelaciones:</b> si cancelas mas del ' + c.cancelRatePct + '% de los viajes aceptados, la cuenta se bloquea.</li>' +
+    '<li><b>Viaje seguro (opcional):</b> no minimices ni cierres la app durante el viaje y ganas ' + c.safeBonusPct + '% de bonificacion.</li></ol>';
+  h += '<button class="btn" onclick="ackTutorial()">Entendido</button>';
+  return wrap(h, true);
+}
+function statusTag(st){ var cls = st === 'aprobado' ? '' : (st === 'pendiente' || st === 'correccion' ? 'warn' : 'bad'); return '<span class="tag ' + cls + '">' + (st === 'correccion' ? 'pide actualizacion' : st) + '</span>'; }
 function ratingNum(d){ return d.ratingCount ? (d.ratingSum / d.ratingCount).toFixed(1) : ''; }
 function ratingOf(d){ return d.ratingCount ? ratingNum(d) + ' ★' : 'Nuevo'; }
 function tripRoute(t){ return esc(t.from.label) + ' → ' + esc(t.to.label); }
@@ -1141,7 +1456,7 @@ function nearbyHtml(){
   if(!list.length) return h + '<p class="muted">No hay choferes conectados cerca ahora. Si pedis, les llega apenas se conecten.</p>';
   h += '<div class="card">';
   list.forEach(function(n){
-    h += '<div class="kv" style="cursor:pointer;align-items:center" onclick="selectDriver(\'' + n.d.id + '\')"><span><b style="color:var(--ink)">' + esc(n.d.name.split(' (')[0]) + '</b> · ' + vehLabel(n.d.vehicle) + ' · ' + ratingOf(n.d) + '<br><small>' + esc(vehText(n.d)) + ' · ' + kmTxt(n.km) + ' · ' + n.eta + ' min</small></span><b>' + (sel === n.d.id ? 'Elegido ✓' : 'Elegir') + '</b></div>';
+    h += '<div class="kv" style="cursor:pointer;align-items:center" onclick="selectDriver(\'' + n.d.id + '\')">' + vehImg(n.d, 40) + '<span style="flex:1"><b style="color:var(--ink)">' + esc(n.d.name.split(' (')[0]) + '</b> · ' + vehLabel(n.d.vehicle) + ' · ' + ratingOf(n.d) + '<br><small>' + esc(vehText(n.d)) + ' · ' + kmTxt(n.km) + ' · ' + n.eta + ' min' + (n.stale ? ' · ubicacion de hace ' + Math.max(1, Math.round(n.age / 60)) + ' min' : '') + '</small></span><b>' + (sel === n.d.id ? 'Elegido ✓' : 'Elegir') + '</b></div>';
   });
   h += '</div>';
   return h + (sel ? '<button class="btn ghost sm" onclick="selectDriver(null)">Cualquier chofer</button>' : '<p class="muted">Toca un chofer (en la lista o en el mapa) para pedirle a el, o pedi y le llega a todos los conectados.</p>');
@@ -1173,12 +1488,19 @@ function tripCard(t){
        '<div class="kv"><span>' + vehLabel(t.vehicle) + ' · ' + kmTxt(t.km) + '</span><b>' + fmt(t.price) + '</b></div>' +
        '<div class="kv"><span>Pago</span><b>' + payLabel(t.pay) + '</b></div>';
   if(t.status === 'aceptado' && t.approach){ var la = liveApproach(t); h += '<div class="kv"><span>Llegada del chofer</span><b>' + kmTxt(la.km) + ' · ' + la.min + ' min</b></div>'; }
-  if(d) h += '<div class="kv"><span>Vehiculo</span><b>' + esc(vehText(d)) + ' · ' + esc(d.veh.patente) + '</b></div>';
+  if(d) h += '<div class="kv"><span>' + vehImg(d, 40) + 'Vehiculo</span><b>' + esc(vehText(d)) + ' · ' + esc(d.veh.patente) + '</b></div>';
   h += '</div>';
   if(t.status === 'buscando' && tgd) h += '<div class="note ok">' + (waitT ? 'Pedido enviado solo a ' + esc(tgd.name.split(' (')[0]) + '. Si no responde en ' + S.cfg.targetSec + ' segundos se avisa a los demas choferes.' : 'Ahora lo ven todos los choferes cercanos.') + '</div>';
   if(t.feeCharged) h += '<p class="muted">Incluye un cargo de ' + fmt(t.feeCharged) + ' por una cancelacion anterior.</p>';
   if(t.items && t.items.length) h += '<p class="muted">Incluye: ' + t.items.map(function(i){ return i.label + ' +' + i.pct + '%'; }).join(', ') + '. El precio no cambia durante el viaje.</p>';
-  if(d && (t.status === 'aceptado' || t.status === 'en_curso')) h += driverBreakdown(d);
+  if(d && (t.status === 'aceptado' || t.status === 'en_curso')){
+    var lpp = livePos(t);
+    if(lpp && lpp.age > S.cfg.posTtlSec) h += '<div class="note">' + (lpp.bg ? 'El chofer tiene la app minimizada. ' : '') + 'Ultima ubicacion conocida hace ' + Math.max(1, Math.round(lpp.age / 60)) + ' min.</div>';
+    if(t.status === 'en_curso'){
+      h += t.finishRequested ? '<div class="note ok">Pediste finalizar el viaje: el chofer ya puede finalizarlo.</div>' : '<button class="btn ghost" onclick="ui.modal={type:\'finreq\',tid:\'' + t.id + '\'};render()">Solicitar finalizar el viaje</button><p class="muted">Si queres bajar antes de llegar, avisale al chofer y toca este boton.</p>';
+    }
+    h += driverBreakdown(d);
+  }
   if(t.status !== 'en_curso'){
     var blocked = t.driverId && tripAgeSec(t) > S.cfg.cancelMaxSec;
     h += '<button class="btn ghost" ' + (blocked ? 'disabled' : '') + ' onclick="askCancelPassenger(\'' + t.id + '\')">Cancelar viaje</button><p class="muted">' + cancelInfoText(t) + '</p>';
@@ -1215,7 +1537,8 @@ function receiptHtml(t, who){
   } else {
     h += '<div class="kv"><span>Forma de pago</span><b>' + (isCash(t.pay) ? payLabel(t.pay) + ', lo cobraste vos' : 'Tarjeta, cobrado por la app') + '</b></div>' +
          '<div class="kv"><span>' + (isCash(t.pay) ? 'Descontado de tu saldo' : 'Acreditado a tu cuenta') + '</span><b>' + fmt(isCash(t.pay) ? comm : t.price - comm) + '</b></div>' +
-         '<div class="kv"><span>Ganancia neta del viaje</span><b>' + fmt(t.price - comm) + '</b></div>';
+         (t.bonus ? '<div class="kv"><span>Bonificacion Viaje seguro</span><b>+' + fmt(t.bonus) + '</b></div>' : '') +
+         '<div class="kv"><span>Ganancia neta del viaje</span><b>' + fmt(t.price - comm + (t.bonus || 0)) + '</b></div>';
   }
   return h + '</div>';
 }
@@ -1229,7 +1552,7 @@ function insuranceRow(d){
 function driverBreakdown(d){
   var licOk = !!d.docs.licencia && !!d.licenciaVence && d.licenciaVence >= todayISO();
   var h = '<h3>Datos del chofer y del vehiculo</h3><div class="card">';
-  h += insuranceRow(d);
+  h += insuranceRow(d) + (d.safeMode ? '<div class="kv"><span>Viaje seguro</span><b><span class="tag good">Activado</span></b></div>' : '') + (d.bio ? '<div class="kv"><span>Sobre el chofer</span><b>' + esc(d.bio) + '</b></div>' : '');
   h += '<div class="kv"><span>Licencia de conducir</span><b>' + (licOk ? '<span class="tag good">Vigente</span>' : '<span class="tag bad">Vencida</span>') + '</b></div>';
   h += '<div class="kv"><span>Estado del vehiculo</span><b>' + (d.danos ? '<span class="tag warn">' + esc(d.danos) + '</span>' : '<span class="tag good">Sin desperfectos informados</span>') + '</b></div>';
   h += '<div class="kv"><span>Documentacion</span><b>' + (docsComplete(d) ? '<span class="tag good">Verificada</span>' : '<span class="tag bad">Incompleta</span>') + '</b></div>';
@@ -1243,8 +1566,8 @@ function modalAccepted(t){
   var ap = t.approach || {km: 0, min: 1}, first = d.name.split(' (')[0];
   var h = '<div class="cm"><h2>' + esc(first) + ' acepto tu pedido y esta yendo por vos</h2>';
   h += '<div class="eta"><div><b>' + kmTxt(ap.km) + '</b><span>Distancia</span></div><div><b>' + ap.min + ' min</b><span>Llegada estimada</span></div></div>';
-  h += '<div class="dhead"><div class="avatar">' + esc(first.charAt(0).toUpperCase()) + '<em>' + (d.ratingCount ? '★ ' + ratingNum(d) : 'Nuevo') + '</em></div><div><b style="font-size:16px">' + esc(first) + '</b><div class="muted">' + (d.ratingCount ? d.ratingCount + ' calificaciones' : 'Todavia sin calificaciones') + '</div></div></div>';
-  h += '<div class="card"><div class="kv"><span>Vehiculo</span><b>' + esc(vehText(d)) + '</b></div><div class="kv"><span>Color</span><b>' + esc(d.veh.color || '-') + '</b></div><div class="kv"><span>Patente</span><b>' + esc(d.veh.patente || '-') + '</b></div></div>';
+  h += '<div class="dhead"><div class="avatar">' + (d.avatar ? '<img src="' + d.avatar + '" alt="">' : esc(first.charAt(0).toUpperCase())) + '<em>' + (d.ratingCount ? '★ ' + ratingNum(d) : 'Nuevo') + '</em></div><div><b style="font-size:16px">' + esc(first) + '</b><div class="muted">' + (d.ratingCount ? d.ratingCount + ' calificaciones' : 'Todavia sin calificaciones') + '</div></div></div>';
+  h += '<div class="card"><div class="kv"><span>' + vehImg(d, 52) + 'Vehiculo</span><b>' + esc(vehText(d)) + '</b></div><div class="kv"><span>Color</span><b>' + esc(d.veh.color || '-') + '</b></div><div class="kv"><span>Patente</span><b>' + esc(d.veh.patente || '-') + '</b></div></div>';
   h += '<button class="btn" style="margin-bottom:0" onclick="ackAccept(\'' + t.id + '\')">Entendido</button></div>';
   return wrap(h, true);
 }
@@ -1280,6 +1603,12 @@ function modalCancel(t){
   h += '<button class="btn bad" onclick="cancelByPassenger(\'' + t.id + '\')">Si, cancelar viaje</button><button class="btn ghost" onclick="closeModal()">Volver</button>';
   return wrap(h, false);
 }
+function modalFinReq(t){
+  if(!t) return '';
+  var h = '<h2>Solicitar finalizar el viaje</h2><p>Avisale primero al chofer que queres bajar. Al enviar la solicitud, el chofer podra finalizar el viaje aunque todavia no este en el destino.</p>';
+  h += '<button class="btn" onclick="requestFinish(\'' + t.id + '\')">Solicitar finalizar</button><button class="btn ghost" onclick="closeModal()">Volver</button>';
+  return wrap(h, false);
+}
 function modalAddPlace(){
   var m = ui.modal;
   var h = '<h2>Nuevo destino</h2><label>Nombre</label><input id="add-name" type="text" placeholder="Ej: Casa, Trabajo, Abuela" value="' + esc(m.name) + '" oninput="ui.modal.name=this.value" autocomplete="off">';
@@ -1298,6 +1627,7 @@ function autoModal(){
   } else if(S.role === 'chofer'){
     var d = curDriver(), r = pendingRequestFor(d);
     if(r) return modalRequest(r, d);
+    if(d && !rd(localStorage, KEY + '_tut_' + d.id)) return modalTutorial();
   }
   return '';
 }
@@ -1306,34 +1636,28 @@ function modalHtml(){
   if(m){
     if(m.type === 'addplace') return m.picking ? '' : modalAddPlace();
     if(m.type === 'pay') return modalPay();
+    if(m.type === 'tutorial') return modalTutorial();
     if(m.type === 'cancel') return modalCancel(getTrip(m.tid));
+    if(m.type === 'finreq') return modalFinReq(getTrip(m.tid));
   }
   return autoModal();
 }
 
 /* ----- vista del chofer ----- */
-function regForm(){
-  var h = '<h2>Registro de chofer</h2><label>Nombre y apellido</label><input type="text" id="reg-name">';
-  h += '<label>Vehiculo</label><select id="reg-veh"><option value="auto">Auto</option><option value="moto">Moto</option></select>';
-  h += '<label>Marca</label><input type="text" id="reg-marca"><label>Modelo</label><input type="text" id="reg-modelo"><label>Año</label><input type="number" id="reg-anio" placeholder="2016"><label>Color</label><input type="text" id="reg-color"><label>Patente</label><input type="text" id="reg-patente">';
-  h += '<label>Desperfectos o daños del vehiculo (si no tiene, dejalo vacio)</label><input type="text" id="reg-danos" placeholder="Ej: raspon en paragolpes trasero">';
-  h += '<h3>Documentacion (en la app real se sube la foto)</h3>';
-  [['dni', 'Foto del DNI'], ['selfie', 'Selfie para comparar con el DNI'], ['licencia', 'Foto de la licencia'], ['cedula', 'Foto del vehiculo y cedula verde'], ['seguro', 'Foto del seguro'], ['cascos', 'Foto de ambos cascos (motos)']].forEach(function(x){
-    h += '<div class="check"><input type="checkbox" id="reg-' + x[0] + '"><span>' + x[1] + '</span></div>';
-  });
-  h += '<label>Vencimiento de la licencia</label><input type="date" id="reg-lic" value="' + isoIn(365) + '"><label>Vencimiento del seguro</label><input type="date" id="reg-seg" value="' + isoIn(180) + '">';
-  return h + '<button class="btn green" onclick="registerDriver()">Enviar registro</button>';
-}
 function viewChofer(){
   var h = brand('Chofer'), d = curDriver();
-  if(!d) return h + '<div class="note ok">Este dispositivo todavia no tiene un chofer registrado. Completa el registro: un administrador lo revisa antes de habilitarte. Cada dispositivo puede registrar un solo chofer.</div>' + regForm();
+  if(!d) return h + '<div class="note ok">Este dispositivo todavia no tiene un chofer registrado. Completa el registro: un administrador lo revisa antes de habilitarte. Cada dispositivo puede registrar un solo chofer.</div><button class="btn ghost sm" onclick="ui.modal={type:\'tutorial\'};render()">Ver como funciona</button>' + profileForm(null, 'Registro de chofer');
   if(!d) return h;
-  if(d.status === 'pendiente') return h + '<div class="note">Tu registro esta en revision. Un administrador va a revisar tus documentos y te habilita.</div>';
-  if(d.status === 'rechazado') return h + '<div class="note bad">Tu registro fue rechazado. Corregi tus documentos y volve a registrarte.</div><button class="btn" onclick="reRegister()">Volver a registrarme</button>';
+  if(d.status === 'pendiente') return h + '<div class="note">Tu registro esta en revision. Un administrador va a revisar tus documentos y te habilita.</div><button class="btn ghost sm" onclick="ui.modal={type:\'tutorial\'};render()">Ver como funciona</button>';
+  if(d.status === 'correccion') return h + '<div class="note"><b>El administrador te pidio actualizar tu registro</b>' + ((d.reviewItems || []).length ? '<ul style="margin:8px 0 0 18px;padding:0">' + d.reviewItems.map(function(k){ return '<li>' + esc(REV_LABEL[k] || k) + '</li>'; }).join('') + '</ul>' : '') + (d.reviewNote ? '<p style="margin:8px 0 0">Mensaje: ' + esc(d.reviewNote) + '</p>' : '') + '</div>' + profileForm(d, 'Actualiza tu registro');
+  if(d.status === 'rechazado') return h + '<div class="note bad">Tu registro fue rechazado.' + (d.blockReason ? ' Motivo: ' + esc(d.blockReason) : '') + '</div><button class="btn" onclick="reRegister()">Volver a registrarme</button>';
   if(d.status === 'bloqueado') return h + '<div class="note bad">Cuenta bloqueada: ' + esc(d.blockReason || 'revision pendiente') + '. Un administrador la tiene que revisar.</div>';
 
   var ok = docsVigentes(d), act = activeTripOfDriver(d);
   h += '<div class="rowh"><h2>' + esc(d.name) + '</h2>' + mapToggleBtn() + '</div>';
+  h += '<div class="dhead" style="margin:4px 0 12px"><div class="avatar" style="width:48px;height:48px;flex-basis:48px;font-size:20px">' + (d.avatar ? '<img src="' + d.avatar + '" alt="">' : esc(d.name.charAt(0).toUpperCase())) + '</div><div>' + vehImg(d, 54) + '<span class="muted">' + esc(vehText(d)) + ' · ' + esc(d.veh.patente) + '</span>' + (d.bio ? '<div class="muted">' + esc(d.bio) + '</div>' : '') + '</div></div>';
+  h += '<button class="btn ghost sm" onclick="ui.editProfile=true;ui.form=null;render()">Editar perfil y vehiculo</button><button class="btn ghost sm" onclick="ui.modal={type:\'tutorial\'};render()">Guia del chofer</button>';
+  if(ui.editProfile) return h + profileForm(d, 'Editar perfil y vehiculo');
   var done = S.trips.filter(function(x){ return x.driverId === d.id && x.status === 'completado' && !x.seenDriver; })[0];
   if(done) h += '<div class="note ok"><b>Viaje finalizado</b></div>' + receiptHtml(done, 'chofer') + '<button class="btn ghost" onclick="seeReceipt(\'' + done.id + '\')">Listo</button>';
   if(!ok) h += '<div class="note bad">Tu seguro o tu licencia estan vencidos. No podes recibir pedidos hasta renovarlos.</div>';
@@ -1343,6 +1667,7 @@ function viewChofer(){
   h += '<p class="muted">' + esc(vehText(d)) + ' · ' + esc(d.veh.patente) + ' · Seguro hasta ' + fd(d.seguroVence) + ' · Licencia hasta ' + fd(d.licenciaVence) + '</p>';
   h += '<p class="muted">Ubicacion: ' + (ui.me ? 'GPS real (±' + Math.round(ui.me.acc || 0) + ' m)' : (ui.geoErr === 'denied' ? 'permiso denegado, se usa una posicion simulada' : 'buscando GPS... mientras tanto simulada')) + '</p>';
   if(!audioOk()) h += '<button class="btn ghost sm" onclick="unlockAudio();ringSound()">Activar sonido de avisos</button>';
+  h += '<div class="check"><input type="checkbox" ' + (d.safeMode ? 'checked' : '') + ' onchange="toggleSafe()"><span><b>Viaje seguro</b> (opcional): durante un viaje no podes minimizar ni cerrar la app y recibis ' + S.cfg.safeBonusPct + '% de bonificacion por buena conducta.</span></div>';
   h += '<button class="btn ' + (d.online ? 'bad' : 'green') + '" onclick="toggleOnline()">' + (d.online ? 'Desconectarme' : 'Conectarme y recibir pedidos') + '</button>';
 
   if(act){
@@ -1352,13 +1677,24 @@ function viewChofer(){
     h += '<div class="card"><div class="kv"><span>Recorrido</span><b>' + tripRoute(act) + '</b></div>' +
          '<div class="kv"><span>Cobrar</span><b>' + fmt(act.price) + (isCash(act.pay) ? ' (' + payLabel(act.pay).toLowerCase() + ')' : ' (ya pagado)') + '</b></div>' +
          '<div class="kv"><span>Comision</span><b>' + fmt(commissionFor(act.price, act.pay)) + '</b></div></div>';
-    if(act.status === 'aceptado') h += '<button class="btn" onclick="startTrip(\'' + act.id + '\')">Iniciar viaje</button>';
-    if(act.status === 'en_curso') h += '<button class="btn green" onclick="finishTrip(\'' + act.id + '\')">Finalizar viaje</button>';
+    if(act.safe) h += '<div class="note ok"><b>Viaje seguro activo:</b> no minimices ni cierres la app hasta finalizar' + (act.safeBreaks > 0 ? '. <b>Saliste de la app: perdiste la bonificacion de este viaje.</b>' : ' y ganas ' + S.cfg.safeBonusPct + '% de bonificacion.') + '</div>';
+    if(act.status === 'aceptado'){
+      var sc = startCheck(act, ui.me);
+      h += '<div class="note ' + (sc.ok ? 'ok' : '') + '">' + (!S.cfg.geofenceOn ? 'Control de cercania desactivado (modo prueba).' : (sc.ok ? 'Ya estas cerca del pasajero (' + Math.round(sc.dist) + ' m): podes iniciar el viaje.' : sc.msg)) + '</div>';
+      h += '<button class="btn" onclick="startTrip(\'' + act.id + '\')">Iniciar viaje</button>';
+    }
+    if(act.status === 'en_curso'){
+      var fc = finishCheck(act, ui.me);
+      h += '<div class="note ' + (fc.ok ? 'ok' : '') + '">' + (!S.cfg.geofenceOn ? 'Control de cercania desactivado (modo prueba).' : (fc.requested ? 'El pasajero solicito finalizar el viaje: ya podes finalizarlo.' : (fc.ok ? 'Estas en el destino (' + Math.round(fc.dist) + ' m): podes finalizar el viaje.' : fc.msg))) + '</div>';
+      h += '<button class="btn green" onclick="finishTrip(\'' + act.id + '\')">Finalizar viaje</button>';
+    }
     h += '<button class="btn ghost" ' + (left > 0 ? 'disabled' : '') + ' onclick="cancelByDriver(\'' + act.id + '\')">' + (left > 0 ? 'Cancelar (disponible pasados ' + Math.round(S.cfg.cancelWaitSec / 60) + ' min del aceptado)' : 'Cancelar viaje') + '</button>';
     h += '<p class="muted">Los cancelamientos cuentan en tus estadisticas: sobre ' + S.cfg.cancelRatePct + '% la cuenta se bloquea.</p>';
   } else if(d.online && ok){
-    var reqs = S.trips.filter(function(t){ return t.status === 'buscando' && tripVisibleTo(t, d, true); });
+    var reqsAll = S.trips.filter(function(t){ return t.status === 'buscando' && tripVisibleTo(t, d, true, true); });
+    var reqs = reqsAll.filter(function(t){ return !(isCash(t.pay) && !d.firstLoadDone); });
     h += '<h3>Pedidos disponibles</h3>';
+    if(reqsAll.length > reqs.length) h += '<div class="note">Hay ' + (reqsAll.length - reqs.length) + ' pedido(s) en efectivo o transferencia que no ves porque todavia no hiciste la primera carga de ' + fmt(S.cfg.initialLoad) + '. Cargala mas abajo para recibirlos.</div>';
     if(!reqs.length) h += '<p class="muted">No hay pedidos por ahora. Cuando entre uno te va a saltar un aviso. Para probar, pedi un viaje desde la pestaña Pasajero.</p>';
     reqs.forEach(function(t){
       var why = payBlockReason(d, t);
@@ -1392,7 +1728,7 @@ function adminChoferes(){
   S.drivers.forEach(function(d){
     var miss = docsRequired(d).filter(function(k){ return !d.docs[k]; });
     h += '<div class="card"><b>' + esc(d.name) + '</b> ' + statusTag(d.status) + (d.blockReason ? '<div class="muted">' + esc(d.blockReason) + '</div>' : '');
-    h += '<div class="kv"><span>Vehiculo</span><b>' + vehLabel(d.vehicle) + ' · ' + esc(vehText(d)) + '<br>' + esc(d.veh.patente) + '</b></div>';
+    h += '<div class="kv"><span>' + vehImg(d, 50) + 'Vehiculo</span><b>' + vehLabel(d.vehicle) + ' · ' + esc(vehText(d)) + '<br>' + esc(d.veh.patente) + '</b></div>';
     if(d.danos) h += '<div class="kv"><span>Desperfectos</span><b>' + esc(d.danos) + '</b></div>';
     h += '<div class="kv"><span>Documentos</span><b>' + (miss.length ? '<span class="tag bad">Faltan: ' + miss.join(', ') + '</span>' : '<span class="tag">Completos</span>') + '</b></div>';
     h += '<div class="kv"><span>Seguro vence</span><b>' + fd(d.seguroVence) + (docsVigentes(d) ? '' : ' <span class="tag bad">Vencido</span>') + '</b></div>';
@@ -1400,8 +1736,9 @@ function adminChoferes(){
     h += '<div class="kv"><span>Saldo</span><b>' + fmt(d.saldo) + (d.firstLoadDone ? '' : ' (sin carga inicial)') + '</b></div>';
     h += '<div class="kv"><span>Viajes aceptados</span><b>' + d.accepted + '</b></div><div class="kv"><span>Completados</span><b>' + d.completed + '</b></div>';
     h += '<div class="kv"><span>Cancelados</span><b>' + d.cancelled + ' (' + cancelRate(d) + '%)</b></div>';
-    if(d.status !== 'aprobado') h += '<button class="btn sm green" onclick="setStatus(\'' + d.id + '\',\'aprobado\')">' + (d.status === 'bloqueado' ? 'Desbloquear' : 'Aprobar') + '</button>';
-    if(d.status === 'pendiente') h += '<button class="btn sm bad" onclick="setStatus(\'' + d.id + '\',\'rechazado\')">Rechazar</button>';
+    h += adminExtras(d);
+    if(d.status === 'pendiente') h += reviewBox(d);
+    if(d.status === 'bloqueado' || d.status === 'rechazado') h += '<button class="btn sm green" onclick="setStatus(\'' + d.id + '\',\'aprobado\')">' + (d.status === 'bloqueado' ? 'Desbloquear' : 'Aprobar') + '</button>';
     if(d.status === 'aprobado') h += '<button class="btn sm bad" onclick="setStatus(\'' + d.id + '\',\'bloqueado\')">Bloquear</button>';
     h += '<button class="btn sm ghost" onclick="deleteDriver(\'' + d.id + '\')">Eliminar</button>';
     h += '</div>';
@@ -1424,7 +1761,10 @@ function adminTarifas(){
 function adminZona(){
   var c = S.cfg;
   var h = '<div class="card"><b>Zona de servicio</b><p class="muted">Los pedidos solo se aceptan dentro de este radio. Centro cargado: General Cabrera.</p>' +
-    cfgRow('Centro: latitud', 'center.lat', c.center.lat, 0.0001) + cfgRow('Centro: longitud', 'center.lng', c.center.lng, 0.0001) + cfgRow('Radio (km)', 'radiusKm', c.radiusKm, 0.5) + cfgRow('Choferes "cerca" hasta (km)', 'nearKm', c.nearKm, 0.5) + '<button class="btn ghost" onclick="centerHere()">Usar mi ubicacion actual como centro</button></div>';
+    cfgRow('Centro: latitud', 'center.lat', c.center.lat, 0.0001) + cfgRow('Centro: longitud', 'center.lng', c.center.lng, 0.0001) + cfgRow('Radio (km)', 'radiusKm', c.radiusKm, 0.5) + cfgRow('Choferes "cerca" hasta (km)', 'nearKm', c.nearKm, 0.5) + cfgRow('Chofer visible aunque minimice (seg)', 'posMaxSec', c.posMaxSec, 60) + '<button class="btn ghost" onclick="centerHere()">Usar mi ubicacion actual como centro</button></div>';
+  h += '<div class="card"><b>Inicio y fin del viaje, Viaje seguro</b><p class="muted">El chofer inicia a esta distancia del pasajero y finaliza a esta distancia del destino. Se suma un margen por la precision del GPS (hasta el tope indicado). Para probar sin moverte, pone "Exigir cercania" en 0.</p>' +
+    cfgRow('Exigir cercania (1 = si, 0 = no)', 'geofenceOn', c.geofenceOn) + cfgRow('Iniciar a menos de (m)', 'startRadiusM', c.startRadiusM) + cfgRow('Finalizar a menos de (m)', 'endRadiusM', c.endRadiusM) + cfgRow('Margen maximo por precision GPS (m)', 'marginCapM', c.marginCapM) +
+    cfgRow('Bonificacion Viaje seguro (%)', 'safeBonusPct', c.safeBonusPct) + cfgRow('Tolerancia fuera de la app (seg)', 'safeGraceSec', c.safeGraceSec) + '</div>';
   h += '<div class="card"><b>Feriados y fechas festivas</b><p class="muted">Formato MES-DIA separados por coma (ej: 12-25). Solo estan cargados los feriados de fecha fija; agrega los moviles y la fiesta patronal.</p>' +
     '<input type="text" value="' + esc(c.holidays.join(', ')) + '" onchange="setHolidays(this.value)"></div>';
   return h;
@@ -1440,14 +1780,16 @@ function adminViajes(){
   }).join('');
 }
 function adminGanancias(){
-  var gross = 0, fees = 0, cash = 0, dig = 0, loaded = 0, held = 0, paidOut = 0;
+  var gross = 0, fees = 0, cash = 0, dig = 0, loaded = 0, held = 0, paidOut = 0, bonus = 0;
   S.ledger.forEach(function(l){
     if(l.type === 'comision'){ gross += l.commission; fees += l.fee; if(!isCash(l.pay)) paidOut += l.price - l.commission; if(isCash(l.pay)) cash += l.commission; else dig += l.commission; }
+    else if(l.type === 'bonificacion') bonus += l.amount;
     else loaded += l.amount;
   });
   S.drivers.forEach(function(d){ held += d.saldo; });
   return '<div class="grid"><div class="stat"><span>Comisiones</span><b>' + fmt(gross) + '</b></div><div class="stat"><span>Costo procesador</span><b>' + fmt(fees) + '</b></div></div>' +
-    '<div class="stat"><span>Ganancia neta</span><b>' + fmt(gross - fees) + '</b></div>' +
+    '<div class="stat"><span>Ganancia neta</span><b>' + fmt(gross - fees - bonus) + '</b></div>' +
+    '<div class="card" style="margin-top:12px"><div class="kv"><span>Bonificaciones Viaje seguro pagadas</span><b>-' + fmt(bonus) + '</b></div></div>' +
     '<div class="card" style="margin-top:12px"><div class="kv"><span>Comisiones en efectivo y transferencia</span><b>' + fmt(cash) + '</b></div><div class="kv"><span>Comisiones con tarjeta</span><b>' + fmt(dig) + '</b></div>' +
     '<div class="kv"><span>Pagado a choferes por tarjeta</span><b>' + fmt(paidOut) + '</b></div><div class="kv"><span>Total cargado por choferes</span><b>' + fmt(loaded) + '</b></div><div class="kv"><span>Saldo en cuentas (no retirable)</span><b>' + fmt(held) + '</b></div></div>' +
     '<p class="muted">Una carga de saldo no es ganancia hasta que se descuenta como comision de un viaje. El costo del procesador es una estimacion.</p>';
@@ -1507,7 +1849,7 @@ function render(){
   drawResults(); drawAddResults();
   drawMap();
   if(ui.focusId){ var el = $(ui.focusId); ui.focusId = null; if(el && el.focus){ el.focus(); if(el.select) el.select(); } }
-  scheduleTick(); syncRing();
+  scheduleTick(); syncRing(); syncWake();
 }
 function fitPhone(){
   var ph = $('phone'); if(!ph || typeof window === 'undefined') return;
@@ -1531,7 +1873,7 @@ if(typeof navigator !== 'undefined' && 'serviceWorker' in navigator && location.
 fitPhone();
 fetchWeather();
 setInterval(fetchWeather, 10 * 60 * 1000);
-setInterval(function(){ publishPos(true); }, 10000);
+setInterval(function(){ publishPos(true); publishClientPos(true); }, 10000);
 </script>
 </body>
 </html>
