@@ -173,6 +173,7 @@ label{display:block;font-weight:600;font-size:12px;margin:12px 0 4px;color:var(-
 .dm svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 .dm.sel{background:#a31f34;color:#fff;border-color:#fff}
 .dm.stale{opacity:.55}
+.ptut{text-align:center;padding:24px 8px}.pt-ic{font-size:72px;margin:10px 0}.ptut h2{margin:6px 0}.ptut p{font-size:16px;line-height:1.5;opacity:.9;margin:0 0 18px}.pt-dots{display:flex;gap:8px;justify-content:center;margin-bottom:18px}.pt-dots span{width:9px;height:9px;border-radius:50%;background:rgba(255,255,255,.3)}.pt-dots span.on{background:#fff;width:24px;border-radius:5px}
 .avatar img{width:100%;height:100%;object-fit:cover;border-radius:50%}
 .fbtn{display:inline-block;padding:9px 13px;border:1px solid rgba(255,255,255,.28);border-radius:12px;font-size:13px;font-weight:700;cursor:pointer;margin:4px 6px 4px 0;text-transform:none;letter-spacing:0;color:var(--ink)}
 .vimg{display:inline-flex;flex:0 0 auto;vertical-align:middle;margin-right:8px}
@@ -314,6 +315,8 @@ function diffShared(){
   });
   var del = snap.drivers.filter(function(x){ return !cur.drivers.some(function(y){ return y.id === x.id; }); }).map(function(x){ return x.id; });
   if(del.length){ p.drivers = p.drivers || {upsert: []}; p.drivers.del = del; any = true; }
+  var cdel = Object.keys(snap.clients || {}).filter(function(id){ return !(cur.clients || {})[id]; });
+  if(cdel.length){ p.clients = p.clients || {upsert: {}}; p.clients.del = cdel; any = true; }
   if(cur.nextId !== snap.nextId){ p.nextId = cur.nextId; any = true; }
   return any ? p : null;
 }
@@ -384,7 +387,7 @@ function fbPush(patch){
     var up = {};
     ['drivers', 'trips'].forEach(function(k){ if(patch[k]){ (patch[k].upsert || []).forEach(function(it){ up[k + '/' + it.id] = it; }); (patch[k].del || []).forEach(function(id){ up[k + '/' + id] = null; }); } });
     if(patch.ledger) patch.ledger.push.forEach(function(l){ up['ledger/' + ledgerKey(l)] = l; });
-    ['pos', 'clients'].forEach(function(k){ if(patch[k]) Object.keys(patch[k].upsert).forEach(function(id){ up[k + '/' + id] = patch[k].upsert[id]; }); });
+    ['pos', 'clients'].forEach(function(k){ if(patch[k]){ Object.keys(patch[k].upsert).forEach(function(id){ up[k + '/' + id] = patch[k].upsert[id]; }); (patch[k].del || []).forEach(function(id){ up[k + '/' + id] = null; }); } });
     ['cfg', 'sim', 'nextId'].forEach(function(k){ if(patch[k] !== undefined) up[k] = patch[k]; });
     req = fbj('', {method: 'PATCH', body: JSON.stringify(up)});
   }
@@ -452,6 +455,68 @@ function curDriver(){
   return d;
 }
 function pst(){ var c = S.clients[CID]; if(!c){ c = {strikes: 0, fee: 0, requested: 0, cancelled: 0}; S.clients[CID] = c; } return c; }
+function myProfile(){ var c = S.clients[CID]; return c && c.profile ? c.profile : null; }
+function profOf(id){ var c = S.clients[id]; return c && c.profile ? c.profile : null; }
+function shortName(p){ return p ? esc(p.nombre) + ' ' + esc((p.apellido || '').charAt(0)) + '.' : 'Pasajero'; }
+function hasAccount(){ return !!myProfile(); }
+function pFace(p, sz){ sz = sz || 46; return '<div class="avatar" style="width:' + sz + 'px;height:' + sz + 'px;flex-basis:' + sz + 'px;font-size:' + Math.round(sz / 2.3) + 'px">' + (p && p.photo ? '<img src="' + p.photo + '" alt="">' : esc(p ? (p.nombre || '?').charAt(0).toUpperCase() : '?')) + '</div>'; }
+function pform(){
+  if(!ui.pform){ var p = myProfile() || {}; ui.pform = {nombre: p.nombre || '', apellido: p.apellido || '', dni: p.dni || '', tel: p.tel || '', mail: p.mail || '', photo: p.photo || ''}; }
+  return ui.pform;
+}
+function psset(k, v){ pform()[k] = v; }
+function normDni(v){ return String(v || '').replace(/\D/g, ''); }
+function saveAccount(){
+  var f = pform(), err = '';
+  var n = f.nombre.trim(), a = f.apellido.trim(), dni = normDni(f.dni), tel = String(f.tel || '').replace(/[^\d+]/g, ''), mail = f.mail.trim().toLowerCase();
+  if(n.length < 2) err = 'Escribi tu nombre';
+  else if(a.length < 2) err = 'Escribi tu apellido';
+  else if(dni.length < 7 || dni.length > 9) err = 'El DNI debe tener entre 7 y 9 numeros';
+  else if(tel.replace(/\D/g, '').length < 8) err = 'Escribi un telefono valido';
+  else if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(mail)) err = 'El mail no parece valido';
+  if(!err){
+    for(var id in S.clients){ if(id === CID) continue; var q = profOf(id); if(!q) continue;
+      if(q.dni === dni){ err = 'Ya existe una cuenta con ese DNI'; break; }
+      if(q.mail === mail){ err = 'Ya existe una cuenta con ese mail'; break; } }
+  }
+  if(err){ toast(err); return; }
+  var old = myProfile();
+  pst().profile = {nombre: n, apellido: a, dni: dni, tel: tel, mail: mail, photo: f.photo || '', createdAt: old ? old.createdAt : nowMs()};
+  ui.pform = null; ui.editAcct = false; toast(old ? 'Cuenta actualizada' : 'Cuenta creada. ¡Ya podes pedir tu viaje!'); commit();
+}
+function accountView(){
+  var f = pform(), first = !hasAccount();
+  function inp(k, label, type, ph, extra){ return '<label>' + label + '</label><input type="' + type + '" value="' + esc(f[k]) + '" placeholder="' + ph + '" oninput="psset(\'' + k + '\',this.value)" autocomplete="off" ' + (extra || '') + '>'; }
+  var h = '<h2>' + (first ? 'Crea tu cuenta' : 'Mi cuenta') + '</h2><p class="muted">' + (first ? 'Una sola vez. Los choferes ven tu nombre y tu foto para reconocerte; tu DNI, telefono y mail son solo para la administracion.' : 'Tus datos de pasajero.') + '</p>';
+  h += '<div class="dhead">' + pFace({nombre: f.nombre, photo: f.photo}, 70) + '<div><label class="fbtn">Sacarme una foto<input type="file" accept="image/*" capture="user" style="display:none" onchange="pickPhoto(\'pface\',this)"></label> <label class="fbtn">Elegir de la galeria<input type="file" accept="image/*" style="display:none" onchange="pickPhoto(\'pface\',this)"></label><div class="muted">Foto del rostro (opcional, pero ayuda a que el chofer te reconozca)</div></div></div>';
+  h += inp('nombre', 'Nombre', 'text', 'Ej: Maria') + inp('apellido', 'Apellido', 'text', 'Ej: Gomez') + inp('dni', 'DNI', 'text', 'Sin puntos', 'inputmode="numeric"') + inp('tel', 'Telefono', 'tel', 'Ej: 3584 123456') + inp('mail', 'Mail (para tu futuro inicio de sesion)', 'email', 'nombre@correo.com');
+  h += '<button class="btn" onclick="saveAccount()">' + (first ? 'Crear cuenta' : 'Guardar') + '</button>';
+  if(!first) h += '<button class="btn ghost" onclick="ui.editAcct=false;ui.pform=null;render()">Cancelar</button>';
+  return h;
+}
+/* tutorial del pasajero */
+var PT_SLIDES = [
+  ['📍', 'Elegi a donde vas', 'Toca el mapa o escribi el destino. Tu ubicacion se detecta sola con el GPS.'],
+  ['🚗', 'Mira quien esta cerca', 'Vas a ver los choferes cercanos en el mapa. Podes elegir uno en especial o dejar que lo tome el primero que acepte.'],
+  ['💵', 'Elegi como pagar', 'Efectivo, transferencia o tarjeta. Ves el precio final antes de pedir el viaje.'],
+  ['⏱️', 'Segui tu viaje', 'Ves al chofer llegar en tiempo real. Podes cancelar sin costo durante los primeros minutos.'],
+  ['⭐', 'Llega y califica', 'Al llegar, el chofer finaliza el viaje. Si hace falta, vos tambien podes pedir finalizar. Despues calificalo.']
+];
+function ptutSeen(){ try{ return !!localStorage.getItem(KEY + '_ptut'); }catch(e){ return true; } }
+function ptutView(){
+  var i = ui.ptut, sl = PT_SLIDES[i], last = i === PT_SLIDES.length - 1;
+  var h = '<div class="ptut"><div class="pt-ic">' + sl[0] + '</div><h2>' + sl[1] + '</h2><p>' + sl[2] + '</p><div class="pt-dots">';
+  PT_SLIDES.forEach(function(_, k){ h += '<span class="' + (k === i ? 'on' : '') + '"></span>'; });
+  h += '</div><button class="btn" onclick="ptNext()">' + (last ? 'Empezar' : 'Siguiente') + '</button>';
+  if(!last) h += '<button class="btn ghost" onclick="ptDone()">Saltar</button>';
+  return h + '</div>';
+}
+function ptNext(){ if(ui.ptut >= PT_SLIDES.length - 1) ptDone(); else { ui.ptut++; render(); } }
+function ptDone(){ try{ localStorage.setItem(KEY + '_ptut', '1'); }catch(e){} ui.ptut = null; render(); }
+function deleteClient(id){
+  if(!confirm('Eliminar esta cuenta de pasajero? Podra crear otra.')) return;
+  delete S.clients[id]; commit();
+}
 function inZone(p){ return hav(S.cfg.center, p) <= S.cfg.radiusKm; }
 function estKm(a, b){ return Math.max(0.3, Math.round(hav(a, b) * S.cfg.roadFactor * 10) / 10); }
 function etaMin(km){ return Math.max(1, Math.ceil(km / S.cfg.citySpeed * 60)); }
@@ -925,6 +990,7 @@ function saveSaved(){
 /* ---------- modales ---------- */
 function openPay(){
   var dr = S.draft;
+  if(!hasAccount()){ toast('Primero crea tu cuenta'); render(); return; }
   if(activeTripOfPassenger()){ toast('Ya tenes un viaje en curso'); return; }
   if(!dr.from || !dr.to){ toast('Elegi el origen y el destino'); return; }
   ui.modal = {type: 'pay'}; render();
@@ -962,6 +1028,7 @@ function dismissRequest(tid){
 /* ---------- acciones: pasajero ---------- */
 function requestTrip(){
   var dr = S.draft;
+  if(!hasAccount()){ toast('Primero crea tu cuenta'); ui.modal = null; render(); return; }
   if(activeTripOfPassenger()){ toast('Ya tenes un viaje en curso'); ui.modal = null; render(); return; }
   if(!dr.from || !dr.to){ toast('Elegi el origen y el destino'); return; }
   var tg = dr.driverId ? getDriver(dr.driverId) : null;
@@ -1287,7 +1354,8 @@ function fset(k, v){ var f = fget(); if(k.indexOf('docs.') === 0) f.docs[k.slice
 function updPrev(){ var el = $('vprev'), f = fget(); if(el) el.innerHTML = vehImg({vehicle: f.veh, veh: {marca: f.marca, modelo: f.modelo, color: f.color}}, 76); }
 function pickPhoto(key, inp){
   var file = inp.files && inp.files[0]; if(!file) return;
-  readImage(file, key === 'avatar' ? 160 : 900, key === 'avatar' ? 0.72 : 0.7, function(url){
+  readImage(file, key === 'avatar' ? 160 : (key === 'pface' ? 200 : 900), key === 'avatar' || key === 'pface' ? 0.72 : 0.7, function(url){
+    if(key === 'pface'){ pform().photo = url; render(); return; }
     var f = fget(); if(key === 'avatar') f.avatar = url; else { f.photos[key] = url; f.docs[key] = true; }
     render();
   });
@@ -1306,7 +1374,7 @@ function profileForm(d, title){
   function mark(k){ return req.indexOf(k) >= 0 ? ' <span class="tag warn">Pedido por el administrador</span>' : ''; }
   function inp(k, label, type, ph, extra){ return '<label>' + label + mark(extra || '') + '</label><input type="' + (type || 'text') + '" value="' + esc(f[k]) + '" placeholder="' + (ph || '') + '" oninput="fset(\'' + k + '\',this.value);updPrev()" autocomplete="off">'; }
   var av = f.avatar || (d && d.avatar) || '';
-  h += '<div class="dhead"><div class="avatar">' + (av ? '<img src="' + av + '" alt="">' : esc((f.name || '?').charAt(0).toUpperCase())) + '</div><div><label class="fbtn">Subir foto de perfil<input type="file" accept="image/*" style="display:none" onchange="pickPhoto(\'avatar\',this)"></label><div class="muted">La ven los pasajeros</div></div></div>';
+  h += '<div class="dhead"><div class="avatar">' + (av ? '<img src="' + av + '" alt="">' : esc((f.name || '?').charAt(0).toUpperCase())) + '</div><div><label class="fbtn">Sacarme una foto del rostro<input type="file" accept="image/*" capture="user" style="display:none" onchange="pickPhoto(\'avatar\',this)"></label> <label class="fbtn">Elegir de la galeria<input type="file" accept="image/*" style="display:none" onchange="pickPhoto(\'avatar\',this)"></label><div class="muted">Foto del rostro: la ven los pasajeros</div></div></div>';
   h += '<label>Nombre y apellido</label><input type="text" value="' + esc(f.name) + '" oninput="fset(\'name\',this.value)" autocomplete="off">';
   h += '<label>Descripcion (opcional, hasta 140 caracteres)</label><input type="text" maxlength="140" value="' + esc(f.bio) + '" placeholder="Ej: Conductor con 10 años de experiencia, auto con aire" oninput="fset(\'bio\',this.value)" autocomplete="off">';
   h += '<label>Vehiculo' + mark('vehiculo') + '</label><select onchange="fset(\'veh\',this.value);render()"><option value="auto"' + (f.veh === 'auto' ? ' selected' : '') + '>Auto</option><option value="moto"' + (f.veh === 'moto' ? ' selected' : '') + '>Moto</option></select>';
@@ -1509,7 +1577,11 @@ function tripCard(t){
 }
 function viewPasajero(){
   var t = activeTripOfPassenger(), h = brand('Pasajero');
+  if(ui.ptut == null && !ptutSeen() && !t && !hasAccount()) ui.ptut = 0;
+  if(ui.ptut != null) return h + ptutView();
+  if(!hasAccount() || ui.editAcct) return h + accountView();
   if(t) return h + tripCard(t);
+  h += '<div class="rowh" style="margin-bottom:6px"><span class="muted">Hola, ' + esc(myProfile().nombre) + '</span><span><button class="btn sm ghost" style="width:auto;margin:0 4px 0 0" onclick="ui.ptut=0;render()">Como funciona</button><button class="btn sm ghost" style="width:auto;margin:0" onclick="ui.editAcct=true;render()">Mi cuenta</button></span></div>';
   var dr = S.draft, ready = dr.from && dr.to;
   h += '<div class="rowh"><h2>¿A donde vas?</h2>' + mapToggleBtn() + '</div>' + ctxChips();
   h += '<div class="prows">' + pointRow('from') + pointRow('to') + '</div>';
@@ -1581,6 +1653,7 @@ function modalRating(t){
 function modalRequest(t, d){
   var comm = commissionFor(t.price, t.pay), why = payBlockReason(d, t), more = pendingCountFor(d) - 1;
   var h = '<span class="tag warn">Nuevo pedido</span>' + (more > 0 ? ' <span class="tag gray">+' + more + ' mas</span>' : '');
+  h += '<div class="dhead" style="margin:10px 0 0">' + pFace(profOf(t.clientId), 46) + '<b>' + shortName(profOf(t.clientId)) + '</b></div>';
   h += '<h2 style="margin-top:10px">Un pasajero pide un ' + (t.vehicle === 'auto' ? 'auto' : 'moto') + '</h2>';
   h += '<div class="card"><div class="kv"><span>Retiro</span><b>' + esc(t.from.label) + '</b></div><div class="kv"><span>Destino</span><b>' + esc(t.to.label) + '</b></div><div class="kv"><span>Distancia del viaje</span><b>' + kmTxt(t.km) + '</b></div><div class="kv"><span>Precio</span><b>' + fmt(t.price) + '</b></div><div class="kv"><span>Pago</span><b>' + payLabel(t.pay) + '</b></div><div class="kv"><span>Tu comision</span><b>' + fmt(comm) + '</b></div></div>';
   if(why) h += '<div class="note bad">' + why + '</div>';
@@ -1672,7 +1745,7 @@ function viewChofer(){
 
   if(act){
     var left = Math.max(0, Math.ceil((S.cfg.cancelWaitSec * 1000 - (nowMs() - act.acceptedAt)) / 1000));
-    h += '<h3>Viaje actual</h3>';
+    h += '<h3>Viaje actual</h3><div class="dhead" style="margin:6px 0">' + pFace(profOf(act.clientId), 46) + '<div><b>' + shortName(profOf(act.clientId)) + '</b><div class="muted">Tu pasajero</div></div></div>';
     if(act.status === 'aceptado' && act.approach) h += '<div class="note ok"><b>Ruta recomendada hasta el pasajero:</b> ' + kmTxt(act.approach.km) + ' · ' + act.approach.min + ' min. Seguila en el mapa (linea punteada).</div>';
     h += '<div class="card"><div class="kv"><span>Recorrido</span><b>' + tripRoute(act) + '</b></div>' +
          '<div class="kv"><span>Cobrar</span><b>' + fmt(act.price) + (isCash(act.pay) ? ' (' + payLabel(act.pay).toLowerCase() + ')' : ' (ya pagado)') + '</b></div>' +
@@ -1718,9 +1791,9 @@ function viewChofer(){
 
 /* ----- vista del administrador ----- */
 function viewAdmin(){
-  var tabs = [['choferes', 'Choferes'], ['tarifas', 'Tarifas'], ['zona', 'Zona'], ['viajes', 'Viajes'], ['ganancias', 'Ganancias'], ['simulacion', 'Simulacion']];
+  var tabs = [['choferes', 'Choferes'], ['tarifas', 'Tarifas'], ['zona', 'Zona'], ['pasajeros', 'Pasajeros'], ['viajes', 'Viajes'], ['ganancias', 'Ganancias'], ['simulacion', 'Simulacion']];
   var h = brand('Administracion') + '<div class="pills">' + tabs.map(function(t){ return '<button class="' + (S.adminTab === t[0] ? 'on' : '') + '" onclick="setAdminTab(\'' + t[0] + '\')">' + t[1] + '</button>'; }).join('') + '</div>';
-  var fn = {choferes: adminChoferes, tarifas: adminTarifas, zona: adminZona, viajes: adminViajes, ganancias: adminGanancias, simulacion: adminSim}[S.adminTab] || adminChoferes;
+  var fn = {choferes: adminChoferes, tarifas: adminTarifas, zona: adminZona, pasajeros: adminPasajeros, viajes: adminViajes, ganancias: adminGanancias, simulacion: adminSim}[S.adminTab] || adminChoferes;
   return h + fn();
 }
 function adminChoferes(){
@@ -1742,6 +1815,19 @@ function adminChoferes(){
     if(d.status === 'aprobado') h += '<button class="btn sm bad" onclick="setStatus(\'' + d.id + '\',\'bloqueado\')">Bloquear</button>';
     h += '<button class="btn sm ghost" onclick="deleteDriver(\'' + d.id + '\')">Eliminar</button>';
     h += '</div>';
+  });
+  return h;
+}
+function adminPasajeros(){
+  var ids = Object.keys(S.clients).filter(function(id){ return profOf(id); }), h = '<p class="muted">' + ids.length + ' cuenta(s) de pasajero. Datos personales: tratalos con cuidado.</p>';
+  if(!ids.length) h += '<div class="card muted">Todavia no hay pasajeros registrados.</div>';
+  ids.sort(function(a, b){ return (profOf(b).createdAt || 0) - (profOf(a).createdAt || 0); });
+  ids.forEach(function(id){
+    var p = profOf(id), c = S.clients[id];
+    h += '<div class="card"><div class="dhead" style="margin:0 0 8px">' + pFace(p, 52) + '<div><b>' + esc(p.nombre) + ' ' + esc(p.apellido) + '</b><div class="muted">Alta: ' + fd(new Date(p.createdAt || nowMs()).toISOString().slice(0, 10)) + '</div></div></div>';
+    h += '<div class="kv"><span>DNI</span><b>' + esc(p.dni) + '</b></div><div class="kv"><span>Telefono</span><b>' + esc(p.tel) + '</b></div><div class="kv"><span>Mail</span><b>' + esc(p.mail) + '</b></div>';
+    h += '<div class="kv"><span>Pedidos / cancelados</span><b>' + (c.requested || 0) + ' / ' + (c.cancelled || 0) + '</b></div>';
+    h += '<button class="btn sm ghost" onclick="deleteClient(\'' + id + '\')">Eliminar cuenta</button></div>';
   });
   return h;
 }
@@ -1869,7 +1955,7 @@ if(typeof window !== 'undefined' && window.addEventListener) window.addEventList
 load();
 render();
 syncInit();
-if(typeof navigator !== 'undefined' && 'serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(function(){});
+if(typeof navigator !== 'undefined' && 'serviceWorker' in navigator && location.protocol !== 'file:' && !window.Capacitor) navigator.serviceWorker.register('sw.js').catch(function(){});
 fitPhone();
 fetchWeather();
 setInterval(fetchWeather, 10 * 60 * 1000);
